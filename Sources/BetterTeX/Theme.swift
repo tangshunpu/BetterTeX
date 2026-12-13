@@ -343,7 +343,8 @@ final class SegmentedTabs: NSView {
     var selected = -1 { didSet { refresh(animated: oldValue >= 0 && selected >= 0) } }
     private let thumb = Chip(fill: Theme.segment, radius: 7)
     private var labels: [NSTextField] = []
-    init(_ titles: [String]) {
+    private var icons: [NSImageView] = []
+    init(_ titles: [String], compactIcons: [NSImage?] = []) {
         self.titles = titles; super.init(frame: .zero)
         let track = Chip(fill: Theme.fill, radius: 9); pin(track)
         thumb.shadow = { let s = NSShadow(); s.shadowColor = NSColor.black.withAlphaComponent(0.16); s.shadowBlurRadius = 4; s.shadowOffset = NSSize(width: 0, height: -2); return s }()
@@ -353,19 +354,32 @@ final class SegmentedTabs: NSView {
             label.toolTip = title
             labels.append(label); addSubview(label)
         }
+        if compactIcons.count == titles.count {
+            for (title, image) in zip(titles, compactIcons) {
+                let icon = NSImageView()
+                icon.image = image; icon.toolTip = title; icon.setAccessibilityLabel(title)
+                icon.isHidden = true; icons.append(icon); addSubview(icon)
+            }
+        }
         size(nil, 30); setAccessibilityRole(.tabGroup)
     }
     required init?(coder: NSCoder) { fatalError() }
     override var isFlipped: Bool { true }
     /// Segments share the width in proportion to their titles, so short titles leave room for long ones.
     /// When they do not all fit, the selected one keeps its full title and the others share what is left.
-    private var segmentFrames: [NSRect] {
-        let natural = labels.map { $0.intrinsicContentSize.width + 12 }
-        let widths = Self.segmentWidths(natural: natural, available: bounds.width - 4, selected: selected)
+    private var segments: [(frame: NSRect, icon: Bool)] {
+        let available = bounds.width - 4
+        var natural = labels.map { $0.intrinsicContentSize.width + 12 }
+        var firstIcon = labels.count
+        // Replace trailing titles with icons before truncating names in a narrow dock.
+        while natural.reduce(0, +) > available, !icons.isEmpty, firstIcon > 0 {
+            firstIcon -= 1; natural[firstIcon] = 30
+        }
+        let widths = Self.segmentWidths(natural: natural, available: available, selected: firstIcon == 0 ? -1 : selected)
         var x: CGFloat = 2
-        return widths.map { width in
+        return widths.enumerated().map { index, width in
             defer { x += width }
-            return NSRect(x: x, y: 2, width: width, height: bounds.height - 4)
+            return (NSRect(x: x, y: 2, width: width, height: bounds.height - 4), index >= firstIcon)
         }
     }
     static func segmentWidths(natural: [CGFloat], available: CGFloat, selected: Int) -> [CGFloat] {
@@ -377,14 +391,20 @@ final class SegmentedTabs: NSView {
         let rest = max(0, available - kept) / CGFloat(natural.count - 1)
         return natural.indices.map { $0 == selected ? kept : rest }
     }
-    private func frame(for index: Int) -> NSRect { let frames = segmentFrames; return frames.indices.contains(index) ? frames[index] : .zero }
+    private func frame(for index: Int) -> NSRect { let cells = segments; return cells.indices.contains(index) ? cells[index].frame : .zero }
     override func layout() {
         super.layout()
+        let cells = segments
         for (index, label) in labels.enumerated() {
-            let cell = frame(for: index); let height = label.intrinsicContentSize.height
+            let cell = cells[index].frame; let height = label.intrinsicContentSize.height
+            label.isHidden = cells[index].icon
+            if !icons.isEmpty {
+                icons[index].isHidden = !cells[index].icon
+                icons[index].frame = cell
+            }
             label.frame = NSRect(x: cell.minX, y: cell.midY - height / 2, width: cell.width, height: height)
         }
-        if selected >= 0 { thumb.frame = frame(for: selected) }
+        if cells.indices.contains(selected) { thumb.frame = cells[selected].frame }
     }
     private func refresh(animated: Bool) {
         thumb.isHidden = selected < 0
@@ -410,8 +430,7 @@ final class SegmentedTabs: NSView {
         // AppKit can re-deliver a delayed mouse-down whose location is no longer over the control;
         // without this check such an event would count as a click on the first segment.
         guard bounds.contains(point) else { return }
-        let frames = segmentFrames
-        let index = frames.firstIndex { point.x < $0.maxX } ?? (titles.count - 1)
+        let index = segments.firstIndex { point.x < $0.frame.maxX } ?? (titles.count - 1)
         guard index != selected else { return }
         selected = index; onSelect?(index)
     }

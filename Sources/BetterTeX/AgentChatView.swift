@@ -2,8 +2,7 @@ import AppKit
 import BetterTeXCore
 
 /// A native conversation with an agent CLI: the user's prompts, the agent's replies and a card for
-/// each thing it did (commands, file changes, plans). Each prompt runs one non-interactive turn:
-/// `codex exec --json` for Codex, `claude -p --output-format stream-json` for Claude.
+/// each thing it did (commands, file changes, plans). Each prompt runs one non-interactive turn.
 final class AgentChatView: NSView {
     let provider: AgentProvider
     private var name: String { provider.rawValue }
@@ -101,7 +100,7 @@ final class AgentChatView: NSView {
     /// Starts a turn. `display` is what the user typed; `prompt` may add file context to it.
     @discardableResult func send(prompt: String, display: String, executable: String, directory: URL, environment: [String: String], configuration: AgentConfiguration, sandbox: CodexSandbox) -> Bool {
         guard !running else { return false }
-        // Both CLIs speak through the same event model; only the process differs.
+        // All CLIs speak through the same event model.
         let token = NSObject()
         let run: (@escaping (CodexEvent) -> Void) throws -> (status: Int32, stderr: String)
         do {
@@ -114,8 +113,13 @@ final class AgentChatView: NSView {
                 let request = ClaudeRequest(prompt: prompt, session: thread, configuration: configuration, sandbox: sandbox, instructions: AgentInstructions.text); _ = try request.arguments()
                 let process = ClaudeTurn(); cancelTurn = { process.cancel() }
                 run = { try process.run(request, executable: executable, directory: directory, environment: environment, onEvent: $0) }
+            case .antigravity:
+                let request = AntigravityRequest(prompt: prompt, conversation: thread, configuration: configuration, sandbox: sandbox, instructions: AgentInstructions.text)
+                _ = try request.arguments()
+                let process = AntigravityTurn(); cancelTurn = { process.cancel() }
+                run = { try process.run(request, executable: executable, directory: directory, environment: environment, onEvent: $0) }
             }
-        } catch { append("s\(UUID().uuidString)", .status(error.localizedDescription, failed: true)); return false }
+        } catch { append("s\(UUID().uuidString)", .status(error.localizedDescription, failed: true)); onChange?(); return false }
         turnNumber += 1; let number = turnNumber; turnStarted = false
         self.directory = directory
         codexHome = URL(fileURLWithPath: environment["CODEX_HOME"] ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex").path)
@@ -147,7 +151,7 @@ final class AgentChatView: NSView {
         cancelTurn?(); cancelTurn = nil; turn = nil; setRunning(false)
         append("f\(turnNumber)", .status(L10n.tr("已停止"), failed: false))
     }
-    /// Forgets the conversation; the next prompt starts a new Codex thread.
+    /// Forgets the conversation. The next prompt starts a new thread.
     func reset() {
         cancelTurn?(); cancelTurn = nil; turn = nil; thread = nil; running = false
         ticker?.invalidate(); ticker = nil
@@ -158,7 +162,7 @@ final class AgentChatView: NSView {
         stack.arrangedSubviews.forEach { stack.removeArrangedSubview($0); $0.removeFromSuperview() }
         onChange?()
     }
-    /// Continues a conversation recorded by the Codex CLI. Its earlier messages are not shown.
+    /// Continues a conversation without replaying earlier messages.
     func resume(thread: String, title: String) {
         reset(); self.thread = thread
         append("s\(UUID().uuidString)", .status(L10n.tr("已接上之前的会话：\(title)。之前的消息不在这里显示，\(name) 仍记得上下文。"), failed: false))
@@ -166,6 +170,7 @@ final class AgentChatView: NSView {
     /// Continues a recorded conversation and shows its earlier messages, read from the CLI's log
     /// off the main thread. If the log can't be read, it falls back to the plain notice.
     func resume(_ session: AgentSession, project: URL?) {
+        guard session.file != nil else { resume(thread: session.id, title: session.title); return }
         reset(); thread = session.id; directory = project
         let generation = UUID(); usageGeneration = generation
         append("hload", .status(L10n.tr("正在载入之前的消息…"), failed: false))
@@ -352,7 +357,7 @@ final class AgentChatView: NSView {
     private func changedFiles(_ turn: Int) -> [FileChange] {
         var files: [FileChange] = []
         for key in order where turnOf[key] == turn {
-            guard case .item(let item)? = entries[key], item.kind == .fileChange, item.status != .failed else { continue }
+            guard case .item(let item)? = entries[key], item.kind == .fileChange, item.status == .done else { continue }
             let paths = item.detail.components(separatedBy: "\n").compactMap { line -> String? in
                 let parts = line.components(separatedBy: "  "); let path = parts.dropFirst().joined(separator: "  ")
                 return path.isEmpty ? nil : path
@@ -615,8 +620,8 @@ final class AgentChatView: NSView {
         case .reasoning: return .think
         default:
             let tool = item.text.components(separatedBy: " · ")[0].lowercased()
-            if ["read", "notebookread", "read_file", "view"].contains(tool) { return .read }
-            if ["grep", "glob", "ls", "search", "list_files", "find"].contains(tool) { return .search }
+            if ["read", "notebookread", "read_file", "view", "view_file"].contains(tool) { return .read }
+            if ["grep", "glob", "ls", "search", "list_files", "find", "list_dir", "find_by_name", "grep_search"].contains(tool) { return .search }
             return .tool
         }
     }
@@ -834,7 +839,7 @@ final class AgentChatView: NSView {
             return title.isEmpty ? line : "**\(title.replacingOccurrences(of: "**", with: ""))**"
         }.joined(separator: "\n")
     }
-    private func claudeRow(for key: String, _ entry: Entry) -> NSView? {
+    private func timelineRow(for key: String, _ entry: Entry) -> NSView? {
         switch entry {
         case .status: return nil
         case .user(let text):
@@ -881,7 +886,7 @@ final class AgentChatView: NSView {
                 var note: NSAttributedString?
                 if let code = item.exitCode, code != 0 { note = summary(L10n.tr("退出码 \(code)"), color: Theme.red) }
                 else if lines.count > 1 { note = summary(L10n.tr("\(lines.count) 行")) }
-                var views: [NSView] = [disclosure(key, open: open, tool: "Bash", argument: item.text, summary: note, hasBody: !lines.isEmpty)]
+                var views: [NSView] = [disclosure(key, open: open, tool: provider == .antigravity ? "run_command" : "Bash", argument: item.text, summary: note, hasBody: !lines.isEmpty)]
                 if open, !lines.isEmpty {
                     let (shown, toggle) = clipped(lines, key: key, collapsed: 12, tail: true)
                     views.append(indented(box(wrapped(plain(shown.joined(separator: "\n"), size: 11, color: failed ? Theme.red : Theme.muted, mono: true)))))
@@ -912,7 +917,7 @@ final class AgentChatView: NSView {
         }
     }
     private func row(for key: String, _ entry: Entry) -> NSView {
-        if provider == .claude, let view = claudeRow(for: key, entry) { return view }
+        if provider != .codex, let view = timelineRow(for: key, entry) { return view }
         switch entry {
         case .user(let text):
             let bubble = Chip(fill: Theme.accent.withAlphaComponent(0.18), radius: 12)

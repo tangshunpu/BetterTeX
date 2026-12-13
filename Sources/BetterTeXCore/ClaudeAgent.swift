@@ -230,19 +230,13 @@ public final class ClaudeTurn {
     /// Blocks until the turn ends. Returns the process status and the trailing non-JSON output (for error messages).
     public func run(_ request: ClaudeRequest, executable: String, directory: URL, environment: [String: String], onEvent: @escaping (CodexEvent) -> Void) throws -> (status: Int32, stderr: String) {
         let stream = ClaudeStream(root: directory.standardizedFileURL.path)
-        var pending = "", noise: [String] = []
+        var noise: [String] = []
         func consume(_ line: String) {
             if line.hasPrefix("{") { stream.parse(line: line).forEach(onEvent) }
             else if !line.trimmingCharacters(in: .whitespaces).isEmpty { noise.append(String(line.prefix(400))); if noise.count > 12 { noise.removeFirst() } }
         }
-        let result = try runner.run(executable, try request.arguments(), directory: directory, environment: environment, timeout: 3600) { chunk in
-            pending += chunk
-            while let newline = pending.firstIndex(of: "\n") {
-                let line = String(pending[..<newline]); pending = String(pending[pending.index(after: newline)...])
-                consume(line)
-            }
-        }
-        if !pending.isEmpty { consume(pending) }
+        let result = try runner.run(executable, try request.arguments(), directory: directory, environment: environment, timeout: 3600,
+                                    lineBuffered: true, onOutput: consume)
         return (result.status, noise.joined(separator: "\n"))
     }
 }

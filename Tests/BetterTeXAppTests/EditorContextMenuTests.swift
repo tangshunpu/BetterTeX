@@ -90,7 +90,7 @@ final class EditorContextMenuTests: XCTestCase {
     }
 
     @MainActor func testProofreadingUsesCurrentProviderReadOnlyAndPreservesDraft() async throws {
-        for provider in ["Codex", "Claude"] {
+        for provider in ["Codex", "Claude", "Antigravity"] {
             let fixture = try AgentFixture(); defer { fixture.remove() }
             let panel = TerminalPanel(frame: .zero); defer { panel.stopAll() }
             panel.configure(project: fixture.directory, tools: fixture.tools)
@@ -103,15 +103,56 @@ final class EditorContextMenuTests: XCTestCase {
             panel.select("Output")
             let selection = try context("This are a test. \\cite{key}", file: "paper.tex")
             XCTAssertTrue(panel.proofread(selection))
-            XCTAssertEqual(panel.active, provider == "Claude" ? "Claude" : "Agent")
+            XCTAssertEqual(panel.active, provider == "Codex" ? "Agent" : provider)
             XCTAssertFalse(panel.proofread(selection), "Busy agents must not receive a second request.")
             XCTAssertEqual(composer.string, "Unsent draft"); XCTAssertEqual(panel.attachedContext, pinned)
-            try await fixture.waitForCompletion(provider == "Claude" ? panel.claudeChat : panel.chat)
+            let chat = try XCTUnwrap([panel.chat, panel.claudeChat, panel.antigravityChat].first { $0.provider.rawValue == provider })
+            try await fixture.waitForCompletion(chat)
             let arguments = try fixture.arguments()
-            XCTAssertEqual(arguments.last, selection.proofreadingPrompt)
-            XCTAssertTrue(arguments.contains(provider == "Claude" ? "plan" : "sandbox_mode=\"read-only\""))
+            let prefix = provider == "Antigravity" ? "--print=" + AgentInstructions.text + "\n\n" : ""
+            XCTAssertEqual(arguments.last, prefix + selection.proofreadingPrompt)
+            XCTAssertTrue(arguments.contains(provider == "Codex" ? "sandbox_mode=\"read-only\"" : "plan"))
             XCTAssertEqual(composer.string, "Unsent draft"); XCTAssertEqual(panel.attachedContext, pinned)
         }
+    }
+
+    @MainActor func testAntigravityModelLookupAndConversationStaySeparateAcrossTabs() async throws {
+        _ = NSApplication.shared
+        let fixture = try AgentFixture(); defer { fixture.remove() }
+        let panel = TerminalPanel(frame: NSRect(x: 0, y: 0, width: 380, height: 670))
+        let window = NSWindow(contentRect: panel.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false; window.contentView = panel
+        defer { panel.stopAll(); window.close() }
+        panel.configure(project: fixture.directory, tools: fixture.tools)
+        let tabs = try XCTUnwrap(descendants(panel).compactMap { $0 as? SegmentedTabs }.first)
+        tabs.onSelect?(try XCTUnwrap(tabs.titles.firstIndex(of: "Antigravity")))
+        XCTAssertEqual(panel.active, "Antigravity")
+        for _ in 0..<100 {
+            if !panel.availableModels(for: .antigravity).isEmpty { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(panel.availableModels(for: .antigravity).map(\.id), ["gemini-test"])
+        XCTAssertEqual(panel.availableModels(for: .codex).first?.id, "gpt-6.3-astra")
+        panel.layoutSubtreeIfNeeded()
+        if let path = ProcessInfo.processInfo.environment["BETTERTEX_AGY_PREVIEW"] {
+            let bitmap = try XCTUnwrap(panel.bitmapImageRepForCachingDisplay(in: panel.bounds))
+            panel.cacheDisplay(in: panel.bounds, to: bitmap)
+            try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: path))
+        }
+        let composer = try XCTUnwrap(descendants(panel).compactMap { $0 as? ComposerTextView }.first)
+        composer.string = "Check the paper"; composer.onSubmit?()
+        XCTAssertTrue(panel.hasRunningSessions); XCTAssertEqual(panel.editingAgent(), .antigravity)
+        try await fixture.waitForCompletion(panel.antigravityChat)
+        XCTAssertEqual(panel.antigravityChat.thread, "abcdefgh-1")
+        XCTAssertFalse(try fixture.arguments().contains("--conversation"))
+        XCTAssertFalse(panel.hasRunningSessions)
+        panel.select("Claude"); panel.select("Codex"); panel.select("Antigravity")
+        composer.string = "Continue"; composer.onSubmit?()
+        try await fixture.waitForCompletion(panel.antigravityChat)
+        let args = try fixture.arguments()
+        XCTAssertEqual(Array(args.suffix(3).prefix(2)), ["--conversation", "abcdefgh-1"])
+        XCTAssertNil(panel.chat.thread); XCTAssertNil(panel.claudeChat.thread)
+        panel.stopAll(); XCTAssertNil(panel.antigravityChat.thread)
     }
 
     @MainActor func testUnavailableAgentKeepsDraftAndAttachment() async throws {
@@ -142,9 +183,21 @@ private struct AgentFixture {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("BetterTeX-context-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let executable = directory.appendingPathComponent("agent")
-        try "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"$BETTERTEX_TEST_ARGS\"\n".write(to: executable, atomically: true, encoding: .utf8)
+        try #"""
+        #!/bin/sh
+        if [ "$1" = models ]; then
+            echo 'gemini-test-high    Gemini Test (High)'
+            exit 0
+        fi
+        printf '%s\0' "$@" > "$BETTERTEX_TEST_ARGS"
+        if [ "$1" = --output-format ]; then
+            echo '{"event":"init","conversation_id":"abcdefgh-1"}'
+            echo '{"event":"result","result":{"status":"SUCCESS","response":"Done"}}'
+        fi
+        """#.write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
-        tools = Toolchain(environment: ["BETTERTEX_TEST_ARGS": directory.appendingPathComponent("args").path], paths: ["codex": executable.path, "claude": executable.path])
+        tools = Toolchain(environment: ["BETTERTEX_TEST_ARGS": directory.appendingPathComponent("args").path, "CODEX_HOME": directory.path],
+                          paths: ["codex": executable.path, "claude": executable.path, "agy": executable.path])
     }
     func arguments() throws -> [String] { try String(contentsOf: directory.appendingPathComponent("args"), encoding: .utf8).split(separator: "\0", omittingEmptySubsequences: false).dropLast().map(String.init) }
     func remove() { try? FileManager.default.removeItem(at: directory) }

@@ -13,11 +13,11 @@ final class AdaptiveTerminal: LocalProcessTerminalView {
     }
 }
 
-/// The multi-line prompt field: Return sends, Shift-Return inserts a line break.
-/// The real product icons, read at run time from the Codex and Claude apps installed on this
+/// The real product icons, read at run time from the apps installed on this
 /// Mac (nothing is bundled). Without the app, callers fall back to a generic symbol.
 enum AgentLogo {
-    private static let bundles = ["Agent": ["com.openai.codex", "com.openai.chat"], "Codex": ["com.openai.codex", "com.openai.chat"], "Claude": ["com.anthropic.claudefordesktop"]]
+    private static let bundles = ["Agent": ["com.openai.codex", "com.openai.chat"], "Codex": ["com.openai.codex", "com.openai.chat"],
+                                  "Claude": ["com.anthropic.claudefordesktop"], "Antigravity": ["com.google.antigravity", "com.google.antigravity-ide"]]
     private static var cache: [String: NSImage?] = [:]
     static func image(for tab: String, side: CGFloat) -> NSImage? {
         if cache[tab] == nil {
@@ -29,6 +29,7 @@ enum AgentLogo {
     }
 }
 
+/// The multi-line prompt field: Return sends, Shift-Return inserts a line break.
 final class ComposerTextView: NSTextView {
     var onSubmit: (() -> Void)?
     override func keyDown(with event: NSEvent) {
@@ -38,29 +39,42 @@ final class ComposerTextView: NSTextView {
     }
 }
 
+private extension AgentProvider {
+    var tabName: String { self == .codex ? "Agent" : rawValue }
+}
+
 final class TerminalPanel: Surface, LocalProcessTerminalViewDelegate, NSTextViewDelegate {
     let header = PanelHeader("agent", title: "Agent")
-    // "Agent" is the Codex tab and "Claude" the Claude tab: both are native conversations driven by
-    // the CLI's non-interactive mode. Shell is a terminal session, Output is the build log.
-    private let tabNames = ["Agent", "Claude", "Shell", "Output"]
-    private let switcher = SegmentedTabs(["Codex", "Claude", "Shell", L10n.tr("输出")])
+    private static let tabs: [(name: String, symbol: String, title: String)] = [
+        ("Agent", "bubble.left.and.text.bubble.right", "Codex"), ("Claude", "sparkle", "Claude"),
+        ("Antigravity", "triangle", "Antigravity"), ("Shell", "terminal", "Shell"), ("Output", "text.alignleft", L10n.tr("输出"))
+    ]
+    private let tabNames = tabs.map(\.name)
+    private let switcher = SegmentedTabs(tabs.map(\.title), compactIcons: tabs.map { tab in
+        AgentLogo.image(for: tab.name, side: 18) ?? Theme.symbol(tab.symbol, size: 13, weight: .medium, description: tab.title)
+    })
     let chat = AgentChatView(provider: .codex)
     let claudeChat = AgentChatView(provider: .claude)
+    let antigravityChat = AgentChatView(provider: .antigravity)
+    private var chats: [AgentChatView] { [chat, claudeChat, antigravityChat] }
+    var hasRunningSessions: Bool { !terminals.isEmpty || chats.contains(where: \.running) }
     /// The agent most likely behind a file change seen now: one still working, else one whose
     /// turn ended moments ago (the file watcher reports a little late).
     func editingAgent(now: Date = Date()) -> AgentProvider? {
-        if let busy = [chat, claudeChat].first(where: \.running) { return busy.provider }
-        return [chat, claudeChat].filter { $0.stoppedAt.map { now.timeIntervalSince($0) < 4 } ?? false }
+        if let busy = chats.first(where: \.running) { return busy.provider }
+        return chats.filter { $0.stoppedAt.map { now.timeIntervalSince($0) < 4 } ?? false }
             .max { ($0.stoppedAt ?? .distantPast) < ($1.stoppedAt ?? .distantPast) }?.provider
     }
     /// The conversation behind the active tab, if it is an agent tab.
-    private var activeChat: AgentChatView? { active == "Agent" ? chat : active == "Claude" ? claudeChat : nil }
-    private func idleHint(_ provider: AgentProvider) -> String { L10n.tr("↩ 发送给 \(provider.rawValue) · ⇧↩ 换行 · 使用本机 \(provider.rawValue.lowercased()) 登录") }
+    private var activeChat: AgentChatView? { chats.first { $0.provider.tabName == active } }
+    private func idleHint(_ provider: AgentProvider) -> String { L10n.tr("↩ 发送给 \(provider.rawValue) · ⇧↩ 换行 · 使用本机 \(provider.executableName) 登录") }
     var onOpenFile: ((URL) -> Void)?
     /// A source line or PDF page an agent reply links to.
     var onOpenLocation: ((AgentLocation) -> Void)?
     private var sandboxButton: ActionButton!
-    private var sandbox = CodexSandbox(rawValue: UserDefaults.standard.string(forKey: "agent.codex.sandbox") ?? "") ?? .workspaceWrite
+    // Never inherit a previously granted full-access setting when first switching to agy.
+    private var sandboxKey: String { selectedProvider == .antigravity ? "agent.agy.sandbox" : "agent.codex.sandbox" }
+    private var sandbox: CodexSandbox { CodexSandbox(rawValue: UserDefaults.standard.string(forKey: sandboxKey) ?? "") ?? .workspaceWrite }
     let content = Surface()
     let logView = NSTextView()
     let logScroll = NSScrollView()
@@ -97,6 +111,9 @@ final class TerminalPanel: Surface, LocalProcessTerminalViewDelegate, NSTextView
     var contextLines: ClosedRange<Int>? { didSet { if contextLines != oldValue { updateContextChip() } } }
     private var selectedProvider: AgentProvider = .codex
     private var configurations: [AgentProvider: AgentConfiguration] = [:]
+    private var agyModels: [AgentModel] = []
+    private var agyModelReader: ProcessRunner?
+    private var agyNeedsLogin = false
     private var modelButton: ActionButton!
     private var pendingResume: AgentSession?
     private var history: [AgentSession] = []
@@ -167,7 +184,7 @@ final class TerminalPanel: Surface, LocalProcessTerminalViewDelegate, NSTextView
         sandboxButton = ActionButton("", symbol: "chevron.down", style: .plain) { [weak self] in self?.showSandboxMenu() }; sandboxButton.toolTip = L10n.tr("Agent 可以做什么")
         sandboxButton.setContentCompressionResistancePriority(.init(600), for: .horizontal); sandboxButton.setTitle(sandbox.title)
         sandboxButton.setContentHuggingPriority(.required, for: .horizontal); attach.setContentHuggingPriority(.required, for: .horizontal)
-        for view in [chat, claudeChat] {
+        for view in chats {
             let name = view.provider.rawValue
             view.onOpenFile = { [weak self] in self?.onOpenFile?($0) }
             view.onOpenLocation = { [weak self] in self?.onOpenLocation?($0) }
@@ -271,7 +288,7 @@ final class TerminalPanel: Surface, LocalProcessTerminalViewDelegate, NSTextView
             composer.setFrameSize(NSSize(width: width, height: composer.frame.height)); textDidChange(Notification(name: NSText.didChangeNotification))
         }
         let height = content.bounds.height
-        // Prompt suggestions belong to the Codex start page only, and need room.
+        // Prompt suggestions belong to the agent start pages and need room.
         let hideSuggestions = activeChat == nil || height < 360
         if suggestions?.isHidden != hideSuggestions { suggestions?.isHidden = hideSuggestions }
         if hero?.isHidden != (height < 200) { hero?.isHidden = height < 200 }
@@ -306,7 +323,8 @@ final class TerminalPanel: Surface, LocalProcessTerminalViewDelegate, NSTextView
         NSLayoutConstraint.activate([rail.topAnchor.constraint(equalTo: topAnchor), rail.bottomAnchor.constraint(equalTo: bottomAnchor), rail.leadingAnchor.constraint(equalTo: leadingAnchor), rail.trailingAnchor.constraint(equalTo: trailingAnchor)])
         let expand = ActionButton("", symbol: "chevron.left.2") { [weak self] in self?.onFold?(false) }; expand.toolTip = L10n.tr("展开 Agent 面板  ⌘J")
         railStack.addArrangedSubview(expand); railStack.setCustomSpacing(10, after: expand)
-        for (name, symbol, title) in [("Agent", "bubble.left.and.text.bubble.right", "Codex"), ("Claude", "sparkle", "Claude"), ("Shell", "terminal", "Shell"), ("Output", "text.alignleft", L10n.tr("编译与 Git 输出"))] {
+        for (name, symbol, label) in Self.tabs {
+            let title = name == "Output" ? L10n.tr("编译与 Git 输出") : label
             let button = ActionButton("", symbol: symbol) { [weak self] in self?.onFold?(false); self?.select(name) }
             if let logo = AgentLogo.image(for: name, side: 20) { button.image = logo }
             button.toolTip = L10n.tr("展开并打开 \(title)"); button.setAccessibilityLabel(title); railButtons[name] = button; railStack.addArrangedSubview(button)
@@ -327,7 +345,7 @@ final class TerminalPanel: Surface, LocalProcessTerminalViewDelegate, NSTextView
     /// Tabs with a live session are tinted so a folded panel still shows what is running.
     private func updateRail() {
         for (name, button) in railButtons {
-            let running = name == "Agent" ? !chat.isEmpty : name == "Claude" ? !claudeChat.isEmpty : terminals[name] != nil
+            let running = chats.contains { $0.provider.tabName == name && !$0.isEmpty } || terminals[name] != nil
             button.contentTintColor = running ? Theme.accent : Theme.muted
             // Logos keep their own colours, so idle ones are dimmed instead of tinted.
             if AgentLogo.image(for: name, side: 20) != nil { button.alphaValue = running ? 1 : 0.5 }
@@ -339,7 +357,7 @@ final class TerminalPanel: Surface, LocalProcessTerminalViewDelegate, NSTextView
         let agentRunning = AgentProvider(rawValue: active) != nil && terminals[active] != nil
         let hidden = active == "Shell" || active == "Output"
         composerCard.isHidden = hidden || !rail.isHidden; updateRail()
-        usageView.isHidden = composerCard.isHidden || activeChat == nil
+        usageView.isHidden = composerCard.isHidden || activeChat == nil || activeChat?.provider == .antigravity
         sandboxButton.isHidden = activeChat == nil
         composerScroll.isHidden = agentRunning; composerTools.isHidden = agentRunning; compactAttach.isHidden = !agentRunning
         placeholder.isHidden = agentRunning || !composer.string.isEmpty
@@ -353,7 +371,10 @@ final class TerminalPanel: Surface, LocalProcessTerminalViewDelegate, NSTextView
     func configure(project: URL, tools: Toolchain) {
         cancelQuotaReads(); quotaSnapshots.removeAll(); lastQuotaAttempts.removeAll()
         self.project = project; self.tools = tools
-        chat.configureUsage(environment: tools.environment); claudeChat.configureUsage(environment: tools.environment)
+        chat.configureUsage(environment: tools.environment)
+        clearAgyModels()
+        if activeChat === antigravityChat { loadAgyModels(); showChatOrEmpty() }
+        updateModelButton()
         quotaTimer?.invalidate()
         quotaTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             guard let self else { return }; self.updateUsage()
@@ -377,11 +398,12 @@ final class TerminalPanel: Surface, LocalProcessTerminalViewDelegate, NSTextView
         guard let provider = activeChat?.provider, quotaClients[provider] == nil,
               force || Date().timeIntervalSince(lastQuotaAttempts[provider] ?? .distantPast) >= 60,
               force || window?.isVisible == true,
-              let project, let tools, let executable = tools[provider.rawValue.lowercased()] else { updateUsage(); return }
+              let project, let tools, let executable = tools[provider.executableName] else { updateUsage(); return }
         let read: () throws -> AgentQuotaSnapshot?, client: AgentQuotaClient
         switch provider {
         case .codex: let codex = CodexQuotaClient(); client = codex; read = { try codex.read(executable: executable, environment: tools.environment, directory: project) }
         case .claude: let claude = ClaudeQuotaClient(); client = claude; read = { try claude.read(executable: executable, environment: tools.environment, directory: project) }
+        case .antigravity: updateUsage(); return
         }
         quotaClients[provider] = client; lastQuotaAttempts[provider] = Date(); quotaFailures.remove(provider); updateUsage()
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -397,7 +419,7 @@ final class TerminalPanel: Surface, LocalProcessTerminalViewDelegate, NSTextView
             }
         }
     }
-    deinit { quotaTimer?.invalidate(); quotaClients.values.forEach { $0.cancel() } }
+    deinit { quotaTimer?.invalidate(); quotaClients.values.forEach { $0.cancel() }; agyModelReader?.cancel() }
     /// The conversation tab shows the start page until the first message.
     private func showChatOrEmpty() {
         guard let view = activeChat else { return }
@@ -409,25 +431,34 @@ final class TerminalPanel: Surface, LocalProcessTerminalViewDelegate, NSTextView
         for mode in CodexSandbox.allCases {
             let item = ClosureMenuItem(mode.title, checked: mode == sandbox) { [weak self] in
                 guard let self else { return }
-                self.sandbox = mode; UserDefaults.standard.set(mode.rawValue, forKey: "agent.codex.sandbox"); self.sandboxButton.setTitle(mode.title)
+                UserDefaults.standard.set(mode.rawValue, forKey: self.sandboxKey); self.sandboxButton.setTitle(mode.title)
             }
-            // The same three steps mean a sandbox mode for Codex and a permission mode for Claude.
-            let detail = self.selectedProvider == .claude ? ClaudeRequest.detail(for: mode) : mode.detail
+            let detail: String
+            switch selectedProvider {
+            case .codex: detail = mode.detail
+            case .claude: detail = ClaudeRequest.detail(for: mode)
+            case .antigravity: detail = AntigravityRequest.detail(for: mode)
+            }
             item.toolTip = detail
             if #available(macOS 14.4, *) { item.subtitle = detail }
             menu.addItem(item)
         }
         popUp(menu, from: sandboxButton)
     }
-    /// The Codex tab's start page, or a short notice when another tab's CLI could not start.
+    /// The active agent's start page, or a notice when a CLI could not start.
     func showEmpty() {
-        let codex = activeChat != nil
-        let agent = active == "Claude" ? "Claude" : "Codex"
+        let isChat = activeChat != nil, agent = activeChat?.provider.rawValue ?? active
         if let logo = AgentLogo.image(for: active, side: 56) { emptyIcon.image = logo; emptyIcon.contentTintColor = nil; emptyTile.fill = nil }
-        else { emptyIcon.image = Theme.symbol(codex ? "sparkles" : "terminal", size: 24, weight: .semibold); emptyIcon.contentTintColor = Theme.accent; emptyTile.fill = Theme.accent.withAlphaComponent(0.18) }
-        emptyTitle.stringValue = codex ? L10n.tr("和 \(agent) 一起写作") : L10n.tr("\(active) 未就绪")
-        emptyDescription.stringValue = codex ? L10n.tr("在下方输入要做的事，\(agent) 会在当前项目里阅读、修改文件并运行命令。") : L10n.tr("请先在本机安装并登录对应的命令行工具，然后在「工作区」菜单重新检测工具。")
-        suggestions?.isHidden = !codex
+        else { emptyIcon.image = Theme.symbol(isChat ? "sparkles" : "terminal", size: 24, weight: .semibold); emptyIcon.contentTintColor = Theme.accent; emptyTile.fill = Theme.accent.withAlphaComponent(0.18) }
+        emptyTitle.stringValue = isChat ? L10n.tr("和 \(agent) 一起写作") : L10n.tr("\(active) 未就绪")
+        if activeChat === antigravityChat, let tools, tools["agy"] == nil {
+            emptyDescription.stringValue = L10n.tr("请安装 Antigravity CLI，在终端运行 agy 登录，然后在「工作区 → 本机工具」中重新检测。")
+        } else if activeChat === antigravityChat, agyNeedsLogin {
+            emptyDescription.stringValue = L10n.tr("请先在终端运行 agy 登录 Antigravity，再重试。")
+        } else {
+            emptyDescription.stringValue = isChat ? L10n.tr("在下方输入要做的事，\(agent) 会在当前项目里阅读、修改文件并运行命令。") : L10n.tr("请先在本机安装并登录对应的命令行工具，然后在「工作区」菜单重新检测工具。")
+        }
+        suggestions?.isHidden = !isChat
         content.subviews.forEach { $0.removeFromSuperview() }; empty.translatesAutoresizingMaskIntoConstraints = false; content.addSubview(empty)
         switcher.selected = tabNames.firstIndex(of: active) ?? -1
         NSLayoutConstraint.activate([empty.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16), empty.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16), empty.centerYAnchor.constraint(equalTo: content.centerYAnchor)])
@@ -440,7 +471,7 @@ final class TerminalPanel: Surface, LocalProcessTerminalViewDelegate, NSTextView
         hint.stringValue = L10n.tr("上下文已加入 · 输入消息后发送")
     }
     private func selectConversation() {
-        if activeChat == nil { select(selectedProvider == .claude ? "Claude" : "Agent") }
+        if activeChat == nil { select(selectedProvider.tabName) }
     }
     /// An explicit selection is the complete proofreading scope. Leave the current draft intact.
     @discardableResult func proofread(_ context: AgentSourceContext) -> Bool {
@@ -456,7 +487,7 @@ final class TerminalPanel: Surface, LocalProcessTerminalViewDelegate, NSTextView
         guard !chat.running else { hint.stringValue = L10n.tr("\(agent) 还在处理上一条 · 等它完成或先点停止"); return false }
         guard let project else { hint.stringValue = L10n.tr("请先打开一个项目"); return false }
         guard let tools else { hint.stringValue = L10n.tr("正在检测本机工具，请稍候。"); return false }
-        guard let executable = tools[agent.lowercased()] else { onError?(L10n.tr("未检测到 \(agent.lowercased())。请先安装并登录 \(agent) CLI，然后在「工作区」菜单重新检测工具。")); return false }
+        guard let executable = tools[provider.executableName] else { onError?(L10n.tr("未检测到 \(provider.executableName)。请先安装并登录 \(agent) CLI，然后在「工作区」菜单重新检测工具。")); return false }
         return chat.send(prompt: prompt, display: display, executable: executable, directory: project, environment: tools.environment, configuration: configurations[provider] ?? AgentConfiguration(), sandbox: sandbox)
     }
     /// Sends the composer text to the current native conversation.
@@ -476,11 +507,12 @@ final class TerminalPanel: Surface, LocalProcessTerminalViewDelegate, NSTextView
         let name = requested == "Codex" ? "Agent" : requested
         active = name
         defer { updateComposerMode() }
-        if let provider = AgentProvider(rawValue: name) { selectedProvider = provider; updateModelButton() }
         switcher.selected = tabNames.firstIndex(of: name) ?? -1
         content.subviews.forEach { $0.removeFromSuperview() }
         if let view = activeChat {
-            selectedProvider = view.provider; updateModelButton(); showChatOrEmpty()
+            selectedProvider = view.provider; sandboxButton.setTitle(sandbox.title)
+            if selectedProvider == .antigravity { loadAgyModels() }
+            updateModelButton(); showChatOrEmpty()
             hint.stringValue = view.running ? L10n.tr("\(view.provider.rawValue) 正在工作 · 可在对话里点停止") : idleHint(view.provider)
             refreshUsage(); return
         }
@@ -505,23 +537,47 @@ final class TerminalPanel: Surface, LocalProcessTerminalViewDelegate, NSTextView
         window?.makeFirstResponder(terminal); hint.stringValue = "\(name) · \(project.lastPathComponent)"
     }
     private static func effortTitle(_ value: String) -> String {
-        ["": L10n.tr("CLI 默认"), "none": L10n.tr("无 · none"), "minimal": L10n.tr("最少 · minimal"), "low": L10n.tr("低 · low"), "medium": L10n.tr("中 · medium"), "high": L10n.tr("高 · high"), "xhigh": L10n.tr("极高 · xhigh"), "max": L10n.tr("最大 · max"), "ultra": L10n.tr("超高 · ultra")][value] ?? value
+        ["": L10n.tr("CLI 默认"), "none": L10n.tr("无 · none"), "minimal": L10n.tr("最少 · minimal"), "low": L10n.tr("低 · low"), "medium": L10n.tr("中 · medium"), "high": L10n.tr("高 · high"), "xhigh": L10n.tr("极高 · xhigh"), "max": L10n.tr("最大 · max"), "ultra": L10n.tr("超高 · ultra"), "persistent": L10n.tr("持续 · persistent")][value] ?? value
     }
-    private func availableModels(for provider: AgentProvider) -> [AgentModel] {
-        if provider == .codex {
+    private func clearAgyModels() {
+        agyModelReader?.cancel(); agyModelReader = nil; agyModels.removeAll(); agyNeedsLogin = false
+    }
+    private func loadAgyModels() {
+        guard agyModels.isEmpty, agyModelReader == nil, let project, let tools, let executable = tools["agy"] else { return }
+        let reader = ProcessRunner(); agyModelReader = reader
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let result = try? reader.run(executable, ["models"], directory: project, environment: tools.environment, timeout: 15)
+            let models = result?.succeeded == true ? AgentConfiguration.antigravityModels(from: result?.output ?? "") : []
+            let needsLogin = result?.output.localizedCaseInsensitiveContains("please sign in") == true
+            DispatchQueue.main.async {
+                guard let self, self.agyModelReader === reader else { return }
+                self.agyModelReader = nil; self.agyModels = models; self.agyNeedsLogin = needsLogin
+                if self.selectedProvider == .antigravity { self.updateModelButton() }
+                if self.activeChat === self.antigravityChat, self.antigravityChat.isEmpty { self.showEmpty() }
+            }
+        }
+    }
+    func availableModels(for provider: AgentProvider) -> [AgentModel] {
+        switch provider {
+        case .codex:
             let home = tools?.environment["CODEX_HOME"] ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex").path
             let data = try? Data(contentsOf: URL(fileURLWithPath: home).appendingPathComponent("models_cache.json"))
-            return data.map(AgentConfiguration.codexModels(from:)) ?? []
+            return AgentConfiguration.codexModels(from: data ?? Data(), includeAstraFallback: true)
+        case .claude: return ["opus", "sonnet", "haiku"].map { AgentModel(id: $0, name: $0.capitalized, efforts: provider.efforts) }
+        case .antigravity: return agyModels
         }
-        return ["opus", "sonnet", "haiku"].map { AgentModel(id: $0, name: $0.capitalized, efforts: ["low", "medium", "high", "xhigh", "max"]) }
     }
     private func efforts(for provider: AgentProvider, model: String) -> [String] {
-        availableModels(for: provider).first { $0.id == model }?.efforts ?? (provider == .codex ? AgentConfiguration.knownEfforts : ["low", "medium", "high", "xhigh", "max"])
+        availableModels(for: provider).first { $0.id == model }?.efforts ?? provider.efforts
     }
     private func updateModelButton() {
         let config = configurations[selectedProvider] ?? AgentConfiguration()
-        let name = availableModels(for: selectedProvider).first { $0.id == config.model }?.name ?? config.model
-        modelButton.setTitle(config.model.isEmpty ? L10n.tr("\(selectedProvider.rawValue) 默认") : name)
+        let model = availableModels(for: selectedProvider).first { $0.id == config.model }
+        let name = model?.name ?? config.model
+        let defaultTitle = selectedProvider == .antigravity ? L10n.tr("CLI 默认") : L10n.tr("\(selectedProvider.rawValue) 默认")
+        modelButton.setTitle(config.model.isEmpty ? defaultTitle : name)
+        modelButton.toolTip = config.model.isEmpty ? L10n.tr("选择模型") : config.model
+        effortButton.isEnabled = model?.efforts.isEmpty != true || !config.effort.isEmpty
         // The default effort is just the gauge; a chosen one shows its name next to it.
         effortButton.setTitle(config.effort); effortButton.toolTip = L10n.tr("选择思考强度") + " · " + (config.effort.isEmpty ? L10n.tr("默认强度") : config.effort)
     }
@@ -542,6 +598,10 @@ final class TerminalPanel: Surface, LocalProcessTerminalViewDelegate, NSTextView
             item.representedObject = id; item.state = id == current ? .on : .off; menu.addItem(item)
         }
         add(L10n.tr("CLI 默认"), "")
+        if provider == .antigravity, models.isEmpty, tools?["agy"] != nil {
+            if agyModelReader != nil { menu.addItem(menuHeader(L10n.tr("正在读取 agy 模型…"))) }
+            else { menu.addItem(ClosureMenuItem(L10n.tr("重新读取 agy 模型")) { [weak self] in self?.loadAgyModels() }) }
+        }
         for model in models { add(model.name, model.id) }
         if !current.isEmpty, !models.contains(where: { $0.id == current }) { add(current, current) }
         menu.addItem(.separator())
@@ -560,7 +620,7 @@ final class TerminalPanel: Surface, LocalProcessTerminalViewDelegate, NSTextView
         popUp(menu, from: effortButton)
     }
     private func addRestartItem(to menu: NSMenu, provider: AgentProvider) {
-        guard terminals[provider.rawValue] != nil else { return }
+        guard chats.contains(where: { $0.provider == provider && !$0.isEmpty }) else { return }
         menu.addItem(.separator())
         let restart = NSMenuItem(title: L10n.tr("用当前配置新建会话"), action: #selector(restartSession), keyEquivalent: ""); restart.target = self; menu.addItem(restart)
     }
@@ -596,7 +656,7 @@ final class TerminalPanel: Surface, LocalProcessTerminalViewDelegate, NSTextView
         hint.stringValue = L10n.tr("配置已更新 · 下一条消息生效")
     }
     // MARK: History
-    /// Lists this project's past Codex and Claude conversations, newest first, to resume one.
+    /// Lists this project's past conversations, newest first, to resume one.
     private func showHistory() {
         guard let project else { hint.stringValue = L10n.tr("正在检测本机工具，请稍候"); return }
         let codexHome = tools?.environment["CODEX_HOME"]
@@ -616,7 +676,7 @@ final class TerminalPanel: Surface, LocalProcessTerminalViewDelegate, NSTextView
                         let none = NSMenuItem(title: L10n.tr("还没有会话记录"), action: nil, keyEquivalent: ""); none.isEnabled = false; menu.addItem(none)
                     }
                     for session in sessions {
-                        let when = formatter.localizedString(for: session.date, relativeTo: Date())
+                        let when = session.date == .distantPast ? String(session.id.prefix(8)) : formatter.localizedString(for: session.date, relativeTo: Date())
                         // Keep the menu about as wide as the panel; the full prompt stays in the tooltip.
                         let short = session.title.count > 26 ? String(session.title.prefix(26)) + "…" : session.title
                         let item = NSMenuItem(title: short, action: #selector(self.historyPicked(_:)), keyEquivalent: ""); item.target = self; item.tag = index
@@ -633,18 +693,16 @@ final class TerminalPanel: Surface, LocalProcessTerminalViewDelegate, NSTextView
     @objc private func historyPicked(_ item: NSMenuItem) {
         guard history.indices.contains(item.tag) else { return }
         let session = history[item.tag]
-        selectedProvider = session.provider; updateModelButton()
         newSession(provider: session.provider, resume: session)
     }
     private func newSession(provider: AgentProvider? = nil, resume: AgentSession? = nil) {
         // Agents always mean their native conversation: "new" resets it and history continues a thread there.
-        let target: AgentProvider? = resume?.provider ?? provider ?? (active == "Shell" ? nil : active == "Claude" ? .claude : .codex)
-        if let target {
-            let chat = target == .claude ? claudeChat : self.chat, tab = target == .claude ? "Claude" : "Agent"
+        let target: AgentProvider? = resume?.provider ?? provider ?? (active == "Shell" ? nil : selectedProvider)
+        if let target, let chat = chats.first(where: { $0.provider == target }) {
             let apply = { [weak self] in
                 guard let self else { return }
                 if let resume { chat.resume(resume, project: self.project) } else { chat.reset() }
-                self.select(tab)
+                self.select(target.tabName)
             }
             if chat.running, let window {
                 let alert = NSAlert(); alert.messageText = L10n.tr("停止当前任务并\(resume == nil ? L10n.tr("新建对话") : L10n.tr("切换会话"))？"); alert.informativeText = L10n.tr("\(target.rawValue) 正在处理上一条消息，继续的话会先把它停掉。")
@@ -672,15 +730,16 @@ final class TerminalPanel: Surface, LocalProcessTerminalViewDelegate, NSTextView
         attach(context)
     }
     func stopActive() {
+        if let activeChat { activeChat.stop(); return }
         guard let terminal = terminals.removeValue(forKey: active) else { return }
         terminal.processDelegate = nil; terminal.terminate(); select("Agent")
         hint.stringValue = L10n.tr("会话已结束 · 点击标签重新启动")
     }
     func stopAll() {
-        quotaTimer?.invalidate(); quotaTimer = nil; cancelQuotaReads()
+        quotaTimer?.invalidate(); quotaTimer = nil; cancelQuotaReads(); clearAgyModels()
         quotaSnapshots.removeAll(); project = nil; tools = nil
         for terminal in terminals.values { terminal.processDelegate = nil; terminal.terminate() }
-        terminals.removeAll(); chat.reset(); claudeChat.reset(); logView.string = ""
+        terminals.removeAll(); chats.forEach { $0.reset() }; logView.string = ""
         attachedContext = nil; includeContext = true; setComposer(""); updateContextChip(); select("Agent")
     }
     func append(_ text: String) {

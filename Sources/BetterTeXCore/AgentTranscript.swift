@@ -16,6 +16,7 @@ public enum AgentTranscript {
         switch session.provider {
         case .claude: entries = claude(lines, root: project?.standardizedFileURL.path)
         case .codex: entries = codex(lines)
+        case .antigravity: return ([], 0) // agy exposes a conversation ID, not a JSONL transcript.
         }
         let omitted = max(0, entries.count - limit)
         return (Array(entries.suffix(limit)), omitted)

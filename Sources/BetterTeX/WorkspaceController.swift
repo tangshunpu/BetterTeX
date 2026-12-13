@@ -44,7 +44,7 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
     var compileJob: DispatchWorkItem?
     let watcher = ProjectWatcher()
     var conflicts = Set<URL>()
-    /// Which pieces of each file Codex or Claude wrote, for the change popover's logos.
+    /// Which pieces of each file an agent wrote, for the change popover's logos.
     let authorship = ChangeAuthorship()
     /// The committed text of the active file, for word-level change detail.
     var headText: (url: URL, text: String)?
@@ -352,8 +352,8 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
     func closeProject() {
         guard project != nil else { return }
         guard saveAll() else { return }
-        if !ui.terminal.terminals.isEmpty {
-            let alert = NSAlert(); alert.messageText = L10n.tr("关闭项目并结束终端会话？"); alert.informativeText = L10n.tr("运行中的 Codex、Claude 和 Shell 会话将停止。文件修改已经保存。"); alert.addButton(withTitle: L10n.tr("关闭项目")); alert.addButton(withTitle: L10n.tr("取消"))
+        if ui.terminal.hasRunningSessions {
+            let alert = NSAlert(); alert.messageText = L10n.tr("关闭项目并结束终端会话？"); alert.informativeText = L10n.tr("运行中的 Agent 和 Shell 会话将停止。文件修改已经保存。"); alert.addButton(withTitle: L10n.tr("关闭项目")); alert.addButton(withTitle: L10n.tr("取消"))
             guard alert.runModal() == .alertFirstButtonReturn else { return }
         }
         resetWorkspace(); showStartPage()
@@ -382,8 +382,8 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
     /// Asks before replacing a workspace that still has terminal sessions running.
     func confirmSwitch() -> Bool {
         guard saveAll() else { return false }
-        guard !ui.terminal.terminals.isEmpty else { return true }
-        let alert = NSAlert(); alert.messageText = L10n.tr("切换工作区并结束当前终端会话？"); alert.informativeText = L10n.tr("Codex、Claude 和 Shell 会话会关闭，新会话将在新目录启动。"); alert.addButton(withTitle: L10n.tr("切换")); alert.addButton(withTitle: L10n.tr("取消"))
+        guard ui.terminal.hasRunningSessions else { return true }
+        let alert = NSAlert(); alert.messageText = L10n.tr("切换工作区并结束当前终端会话？"); alert.informativeText = L10n.tr("Agent 和 Shell 会话会关闭，新会话将在新目录启动。"); alert.addButton(withTitle: L10n.tr("切换")); alert.addButton(withTitle: L10n.tr("取消"))
         return alert.runModal() == .alertFirstButtonReturn
     }
     @objc func openFolder() {
@@ -391,8 +391,8 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
         let panel = NSOpenPanel(); panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.prompt = L10n.tr("打开工作区"); panel.directoryURL = project
         panel.beginSheetModal(for: window) { [weak self] response in
             guard response == .OK, let url = panel.url, let self else { return }
-            if !self.ui.terminal.terminals.isEmpty {
-                let alert = NSAlert(); alert.messageText = L10n.tr("切换工作区并结束当前终端会话？"); alert.informativeText = L10n.tr("Codex、Claude 和 Shell 会话会关闭，新会话将在新目录启动。"); alert.addButton(withTitle: L10n.tr("切换")); alert.addButton(withTitle: L10n.tr("取消"))
+            if self.ui.terminal.hasRunningSessions {
+                let alert = NSAlert(); alert.messageText = L10n.tr("切换工作区并结束当前终端会话？"); alert.informativeText = L10n.tr("Agent 和 Shell 会话会关闭，新会话将在新目录启动。"); alert.addButton(withTitle: L10n.tr("切换")); alert.addButton(withTitle: L10n.tr("取消"))
                 guard alert.runModal() == .alertFirstButtonReturn else { return }
             }
             self.loadProject(url)
@@ -977,7 +977,7 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
     }
     @objc func showTools() {
         let alert = NSAlert(); alert.messageText = L10n.tr("本机工具")
-        alert.informativeText = ["latexmk", "pdflatex", "xelatex", "lualatex", "synctex", "codex", "claude", "git"].map { "\($0)\n  \(tools?[$0] ?? L10n.tr("未检测到"))" }.joined(separator: "\n\n")
+        alert.informativeText = ["latexmk", "pdflatex", "xelatex", "lualatex", "synctex", "codex", "claude", "agy", "git"].map { "\($0)\n  \(tools?[$0] ?? L10n.tr("未检测到"))" }.joined(separator: "\n\n")
         alert.addButton(withTitle: L10n.tr("完成")); alert.addButton(withTitle: L10n.tr("重新检测"))
         alert.beginSheetModal(for: window) { [weak self] result in if result == .alertSecondButtonReturn { self?.detectTools() } }
     }
@@ -994,8 +994,8 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
     }
     func prepareToClose() -> Bool {
         guard saveAll() else { return false }
-        if !ui.terminal.terminals.isEmpty {
-            let alert = NSAlert(); alert.messageText = L10n.tr("关闭工作区并结束终端会话？"); alert.informativeText = L10n.tr("运行中的 Codex、Claude 和 Shell 会话将停止。文件修改已经保存。"); alert.addButton(withTitle: L10n.tr("关闭")); alert.addButton(withTitle: L10n.tr("取消"))
+        if ui.terminal.hasRunningSessions {
+            let alert = NSAlert(); alert.messageText = L10n.tr("关闭工作区并结束终端会话？"); alert.informativeText = L10n.tr("运行中的 Agent 和 Shell 会话将停止。文件修改已经保存。"); alert.addButton(withTitle: L10n.tr("关闭")); alert.addButton(withTitle: L10n.tr("取消"))
             if alert.runModal() != .alertFirstButtonReturn { return false }
         }
         return true

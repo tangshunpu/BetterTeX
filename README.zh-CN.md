@@ -32,7 +32,7 @@
 - 🧭 **看得见的文档结构。** 章节、图片和表格在编辑器正文和行号栏里都有标记，文件列表下方有对应的大纲。
 - 🔍 **词级 diff。** 悬停行号栏的改动条，逐词看到改了什么；点击查看完整详情。
 - ⚡ **智能编译。** 实时编译会等一次有意义的编辑完成后再触发，环境没写完不会白白构建。
-- 🤖 **会指路的 Agent。** Codex 和 Claude Code 的回复会排版 LaTeX，并给出可跳转的源码行和 PDF 页码。
+- 🤖 **会指路的 Agent。** Codex、Claude Code 和 Antigravity 的回复会排版 LaTeX，并给出可跳转的源码行和 PDF 页码。
 
 | | |
 | --- | --- |
@@ -40,7 +40,7 @@
 | ⚡ **实时预览** | latexmk、pdfLaTeX、XeLaTeX、LuaLaTeX 自动编译；按住 `⌘` 点击即可在源码与 PDF 之间双向跳转，精确到词 |
 | 🗂️ **项目主页** | 本机和 Overleaf 项目在同一张可搜索的列表里，点一下就打开 |
 | 🍃 **Overleaf 同步** | 实时或定时同步，协作者光标与评论 |
-| 🤖 **Agent** | Codex 和 Claude Code 的原生对话界面，带 diff 和会话历史 |
+| 🤖 **Agent** | Codex、Claude Code 和 Antigravity CLI 的原生对话界面，支持查看 diff 和恢复会话 |
 | 🔀 **Git** | 不离开窗口就能拉取、提交和推送 |
 | 🖼️ **快速插入** | 拖入或粘贴图片，自动生成 `figure` 环境 |
 | 🪶 **原生** | Swift + AppKit + PDFKit，没有 Electron，安装包只有 2.8 MB |
@@ -64,7 +64,10 @@
 1. 在 [Releases](https://github.com/tangshunpu/BetterTeX/releases) 下载 `.dmg`，把 **BetterTeX** 拖到「应用程序」。
 2. 第一次打开：右键应用选「打开」。alpha 版还没有经过 Apple 公证。
 
-还需要本机装有 TeX 发行版，例如 [MacTeX](https://www.tug.org/mactex/) 或 [TinyTeX](https://yihui.org/tinytex/)。Agent 面板是可选的，使用你 Mac 上已登录的 [Codex CLI](https://github.com/openai/codex) 和 [Claude Code](https://claude.com/claude-code)。
+还需要本机装有 TeX 发行版，例如 [MacTeX](https://www.tug.org/mactex/) 或 [TinyTeX](https://yihui.org/tinytex/)。Agent 面板可选，使用你 Mac 上的 [Codex CLI](https://github.com/openai/codex)、[Claude Code](https://claude.com/claude-code) 或 [Antigravity CLI](https://antigravity.google/docs/cli/getting-started/)。
+
+- **Codex** 的模型菜单支持 GPT-6.3-Astra（`gpt-6.3-astra`）。思考强度跟随本机 CLI 缓存，包括可用时的 `persistent`。实际访问权限由账号决定。
+- **Antigravity** 需要单独安装最新版 CLI。在终端运行一次 `agy` 登录，再到「工作区 → 本机工具」点「重新检测」。Antigravity 标签从 `agy models` 读取模型，后续消息按会话 ID 续聊。
 
 **Agent 网络连接。** BetterTeX 将登录 shell 中已有的代理环境变量传给本机 CLI；没有配置代理变量时保持直连。应用不修改系统或 CLI 的代理设置，也不内置代理地址。修改 shell 配置后，在「工作区 → 本机工具」中点「重新检测」，再重试消息。
 

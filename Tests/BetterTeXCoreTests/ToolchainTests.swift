@@ -29,6 +29,14 @@ final class ToolchainTests: XCTestCase {
         XCTAssertTrue(tools.environment["PATH"]?.hasPrefix("/direct tools/bin:") == true)
     }
 
+    func testDiscoversAntigravityCLIFromLoginPath() throws {
+        let executable = directory.appendingPathComponent("agy")
+        try "#!/bin/sh\n".write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let tools = try discover(rc: "export PATH=\"\(directory.path):$PATH\"")
+        XCTAssertEqual(tools[AgentProvider.antigravity.executableName], executable.path)
+    }
+
     func testFinderLaunchPassesShellProxiesToChildProcess() throws {
         let tools = try discover(rc: """
         printf 'shell startup message\\n'

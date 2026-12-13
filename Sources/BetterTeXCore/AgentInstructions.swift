@@ -1,6 +1,6 @@
 import Foundation
 
-/// What BetterTeX tells both agents about where they run, so their replies can point at places the
+/// What BetterTeX tells agents about where they run, so their replies can point at places the
 /// app knows how to open: a source line in the editor (and its spot in the PDF) or a PDF page.
 public enum AgentInstructions {
     public static let text = """

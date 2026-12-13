@@ -5,7 +5,7 @@ enum SampleProject {
         let base = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
             .appendingPathComponent("BetterTeX/First Paper", isDirectory: true)
         try FileManager.default.createDirectory(at: base.appendingPathComponent("sections"), withIntermediateDirectories: true)
-        let files = ["main.tex": main, "sections/introduction.tex": introduction, "references.bib": bibliography, ".gitignore": ".bettertex/\n.DS_Store\n", "README.md": "# Your first paper\n\nEdit main.tex to get started. BetterTeX saves your changes and compiles automatically.\n\nCommand-click a source line or the PDF to jump between them.\n\nUse the Agent panel to launch your locally installed Codex or Claude CLI.\n"]
+        let files = ["main.tex": main, "sections/introduction.tex": introduction, "references.bib": bibliography, ".gitignore": ".bettertex/\n.DS_Store\n", "README.md": "# Your first paper\n\nEdit main.tex to get started. BetterTeX saves your changes and compiles automatically.\n\nCommand-click a source line or the PDF to jump between them.\n\nUse the Agent panel to launch your locally installed Codex, Claude or Antigravity CLI.\n"]
         for (name, text) in files { let url = base.appendingPathComponent(name); if !FileManager.default.fileExists(atPath: url.path) { try text.write(to: url, atomically: true, encoding: .utf8) } }
         return base
     }

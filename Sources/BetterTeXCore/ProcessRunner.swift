@@ -27,7 +27,7 @@ public final class ProcessRunner: @unchecked Sendable {
 
     public func run(_ executable: String, _ arguments: [String] = [], directory: URL? = nil,
                     environment: [String: String]? = nil, timeout: TimeInterval = 120,
-                    onOutput: ((String) -> Void)? = nil) throws -> CommandResult {
+                    lineBuffered: Bool = false, onOutput: ((String) -> Void)? = nil) throws -> CommandResult {
         let child = Process()
         child.executableURL = URL(fileURLWithPath: executable)
         child.arguments = arguments
@@ -50,14 +50,22 @@ public final class ProcessRunner: @unchecked Sendable {
             }
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: deadline)
-        var captured = Data()
+        var captured = Data(), pending = Data()
         while true {
             let chunk = pipe.fileHandleForReading.availableData
             if chunk.isEmpty { break }
             captured.append(chunk)
             if captured.count > 512_000 { captured.removeFirst(captured.count - 512_000) }
-            onOutput?(String(decoding: chunk, as: UTF8.self))
+            if lineBuffered {
+                // Split before decoding so a pipe read in the middle of a UTF-8 scalar is harmless.
+                pending.append(chunk)
+                while let newline = pending.firstIndex(of: 10) {
+                    onOutput?(String(decoding: pending[..<newline], as: UTF8.self))
+                    pending.removeSubrange(...newline)
+                }
+            } else { onOutput?(String(decoding: chunk, as: UTF8.self)) }
         }
+        if !pending.isEmpty { onOutput?(String(decoding: pending, as: UTF8.self)) }
         child.waitUntilExit()
         deadline.cancel()
         lock.lock(); process = nil; let wasCancelled = cancelled; lock.unlock()
@@ -126,7 +134,7 @@ public struct Toolchain {
         env["COLORTERM"] = "truecolor"
         env["LANG"] = env["LANG"] ?? "en_US.UTF-8"
         var tools: [String: String] = [:]
-        for name in ["latexmk", "pdflatex", "xelatex", "lualatex", "bibtex", "biber", "synctex", "git", "codex", "claude"] {
+        for name in ["latexmk", "pdflatex", "xelatex", "lualatex", "bibtex", "biber", "synctex", "git"] + AgentProvider.allCases.map(\.executableName) {
             tools[name] = directories.map { $0 + "/" + name }.first { FileManager.default.isExecutableFile(atPath: $0) }
         }
         return Toolchain(environment: env, paths: tools)

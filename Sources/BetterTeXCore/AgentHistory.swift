@@ -11,7 +11,7 @@ public struct AgentSession: Equatable {
     public init(provider: AgentProvider, id: String, title: String, date: Date, file: URL? = nil) { self.provider = provider; self.id = id; self.title = title; self.date = date; self.file = file }
 }
 
-/// Reads the session logs the Codex and Claude CLIs keep on disk, read-only, to list the
+/// Reads session metadata the agent CLIs keep on disk, read-only, to list the
 /// conversations that belong to a project. Only the head of each log is read.
 public enum AgentHistory {
     static let headBytes = 256 * 1024
@@ -24,12 +24,17 @@ public enum AgentHistory {
         })
     }
 
+    static func validID(_ id: String) -> Bool {
+        id.range(of: #"^[A-Za-z0-9][A-Za-z0-9-]{7,63}\z"#, options: .regularExpression) != nil
+    }
+
     /// Arguments that reopen a session; the id is validated because it reaches the command line.
     public static func resumeArguments(for session: AgentSession) throws -> [String] {
-        guard session.id.range(of: "^[A-Za-z0-9][A-Za-z0-9-]{7,63}$", options: .regularExpression) != nil else { throw BetterTeXError.message(L10n.tr("会话 ID 无效，无法恢复。")) }
+        guard validID(session.id) else { throw BetterTeXError.message(L10n.tr("会话 ID 无效，无法恢复。")) }
         switch session.provider {
         case .codex: return ["resume", session.id]
         case .claude: return ["--resume", session.id]
+        case .antigravity: return ["--conversation", session.id]
         }
     }
 
@@ -38,6 +43,13 @@ public enum AgentHistory {
         switch provider {
         case .claude: return claudeSessions(project: project, home: home, limit: limit)
         case .codex: return codexSessions(project: project, root: URL(fileURLWithPath: codexHome ?? home.appendingPathComponent(".codex").path), limit: limit)
+        case .antigravity:
+            // agy conversations list is account-wide. Its --continue cache is keyed by workspace.
+            let cache = home.appendingPathComponent(".gemini/antigravity-cli/cache/last_conversations.json")
+            guard limit > 0, let data = try? Data(contentsOf: cache),
+                  let latest = try? JSONDecoder().decode([String: String].self, from: data),
+                  let id = latest[project.standardizedFileURL.path], validID(id) else { return [] }
+            return [AgentSession(provider: .antigravity, id: id, title: L10n.tr("继续此项目最近的会话"), date: .distantPast)]
         }
     }
 

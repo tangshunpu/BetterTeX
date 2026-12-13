@@ -49,7 +49,7 @@
 "CLI 默认" = "CLI Default";
 "Claude CLI 不支持该思考强度。" = "Claude CLI does not support this reasoning effort.";
 "Codex 报告了一个错误。" = "Codex reported an error.";
-"Codex、Claude 和 Shell 会话会关闭，新会话将在新目录启动。" = "Codex, Claude, and Shell sessions will close. New sessions will start in the new directory.";
+"Agent 和 Shell 会话会关闭，新会话将在新目录启动。" = "Agent and shell sessions will close. New sessions will start in the new directory.";
 "GPT Luna 正在总结提交说明…" = "GPT Luna is drafting a commit message…";
 "Git %1$@ 失败" = "Git %1$@ failed";
 "Git %1$@ 完成" = "Git %1$@ complete";
@@ -509,7 +509,7 @@
 "输入仓库地址或 owner/repo。私有仓库使用本机已有的 Git 凭据或 SSH 密钥。" = "Enter a repository URL or owner/repo. Private repositories use your existing Git credentials or SSH keys.";
 "输出" = "Output";
 "边栏" = "Sidebar";
-"运行中的 Codex、Claude 和 Shell 会话将停止。文件修改已经保存。" = "Running Codex, Claude, and Shell sessions will stop. File changes have been saved.";
+"运行中的 Agent 和 Shell 会话将停止。文件修改已经保存。" = "Running agent and shell sessions will stop. File changes have been saved.";
 "还没有会话记录" = "No Previous Sessions";
 "还没有项目" = "No Projects Yet";
 "这一轮没有完成。" = "This turn did not complete.";
@@ -785,3 +785,13 @@
 "第 %1$@ 行前的删除" = "Deleted before line %1$@";
 "第 %1$@–%2$@ 行" = "Lines %1$@–%2$@";
 "切换注释" = "Toggle Comment";
+"持续 · persistent" = "Persistent";
+"正在读取 agy 模型…" = "Loading agy models…";
+"计划模式，禁止写入文件、执行命令和调用 MCP 工具" = "Plan mode blocks file writes, commands and MCP tools";
+"自动接受项目内的文件修改，命令使用 Antigravity 终端沙盒" = "Accept workspace edits and use the Antigravity terminal sandbox for commands";
+"请输入要发给 Antigravity 的内容。" = "Enter a message to send to Antigravity.";
+"继续此项目最近的会话" = "Resume the latest session in this project";
+"请先在终端运行 agy 登录 Antigravity，再重试。" = "Run agy in a terminal to sign in to Antigravity, then try again.";
+"请安装 Antigravity CLI，在终端运行 agy 登录，然后在「工作区 → 本机工具」中重新检测。" = "Install Antigravity CLI, run agy in a terminal to sign in, then choose Workspace → Local Tools → Detect Again.";
+"Antigravity 未返回结果，请检查 agy 版本和登录状态。" = "Antigravity returned no result. Check the agy version and sign-in status.";
+"重新读取 agy 模型" = "Reload agy Models";

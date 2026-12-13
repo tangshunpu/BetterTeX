@@ -87,6 +87,23 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(models, [AgentModel(id: "local-model", name: "Local Model", efforts: ["low", "ultra"])])
         XCTAssertEqual(AgentConfiguration.codexModels(from: Data("broken".utf8)), [])
     }
+    func testAstraPickerRespectsCacheVisibilityAndSupportsPersistentOnResume() throws {
+        let id = "gpt-6.3-astra"
+        func picker(_ cache: String) -> [AgentModel] {
+            AgentConfiguration.codexModels(from: Data(cache.utf8), includeAstraFallback: true)
+        }
+        let fallback = try XCTUnwrap(picker("").first)
+        XCTAssertEqual(fallback.id, id)
+        XCTAssertEqual(fallback.efforts, ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"])
+        XCTAssertEqual(picker(#"{"models":[{"slug":"older"}]}"#).map(\.id), [id, "older"])
+        XCTAssertTrue(picker(#"{"models":[{"slug":"gpt-6.3-astra","visibility":"hide"}]}"#).isEmpty)
+        let cached = picker(#"{"models":[{"slug":"gpt-6.3-astra","display_name":"Astra","supported_reasoning_levels":[{"effort":"persistent"},{"effort":"future"}]}]}"#)
+        XCTAssertEqual(cached, [.init(id: id, name: "Astra", efforts: ["persistent"])])
+        let config = AgentConfiguration(model: id, effort: "persistent")
+        let args = try CodexRequest(prompt: "hello", thread: "abcdefgh-1", configuration: config).arguments()
+        XCTAssertEqual(Array(args.suffix(7)), ["--model", id, "-c", #"model_reasoning_effort="persistent""#, "--", "abcdefgh-1", "hello"])
+        XCTAssertThrowsError(try config.arguments(for: .claude))
+    }
     func testClaudeStreamBecomesConversationEventsAndRequestArguments() throws {
         let stream = ClaudeStream()
         XCTAssertEqual(stream.parse(line: #"{"type":"system","subtype":"init","session_id":"639c12a5-7415-4cec-b4a1-e494f611176f"}"#), [.threadStarted("639c12a5-7415-4cec-b4a1-e494f611176f"), .turnStarted])
