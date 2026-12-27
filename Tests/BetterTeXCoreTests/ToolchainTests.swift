@@ -29,12 +29,64 @@ final class ToolchainTests: XCTestCase {
         XCTAssertTrue(tools.environment["PATH"]?.hasPrefix("/direct tools/bin:") == true)
     }
 
-    func testDiscoversAntigravityCLIFromLoginPath() throws {
-        let executable = directory.appendingPathComponent("agy")
+    private func makeExecutable(_ executable: URL) throws {
+        try FileManager.default.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
         try "#!/bin/sh\n".write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+    }
+
+    func testDiscoversAntigravityCLIFromLoginPath() throws {
+        let executable = directory.appendingPathComponent("agy")
+        try makeExecutable(executable)
         let tools = try discover(rc: "export PATH=\"\(directory.path):$PATH\"")
         XCTAssertEqual(tools[AgentProvider.antigravity.executableName], executable.path)
+    }
+
+    func testAntigravitySkipsEditorAliasAndFindsCLIInstalledAfterLaunch() throws {
+        let launcher = directory.appendingPathComponent("Antigravity.app/Contents/Resources/app/bin/antigravity")
+        try makeExecutable(launcher)
+        try FileManager.default.createSymbolicLink(at: directory.appendingPathComponent("agy"), withDestinationURL: launcher)
+        let rc = "export PATH=\"\(directory.path):$PATH\""
+        let tools = try discover(rc: rc)
+        XCTAssertNil(tools["agy"])
+        let cli = directory.appendingPathComponent(".local/bin/agy")
+        try makeExecutable(cli)
+        XCTAssertEqual(tools["agy"], cli.path)
+        XCTAssertEqual(try discover(rc: rc).paths["agy"], cli.path)
+        try FileManager.default.removeItem(at: launcher)
+        XCTAssertEqual(try discover(rc: rc).paths["agy"], cli.path)
+    }
+
+    func testCodexUsesNewerDesktopCLIWithoutDowngradingOrReplacingCustomCommands() throws {
+        let app = directory.appendingPathComponent("ChatGPT.app")
+        let resources = app.appendingPathComponent("Contents/Resources/codex-cli")
+        let bundled = resources.appendingPathComponent("CodexCLI.app/Contents/MacOS/codex")
+        try makeExecutable(bundled)
+        let info = ["CFBundleIdentifier": "com.openai.codex", "CFBundlePackageType": "APPL"]
+        try (info as NSDictionary).write(to: app.appendingPathComponent("Contents/Info.plist"))
+        let manifest = resources.appendingPathComponent("codex-package.json")
+        try #"{"variant":"codex","version":"0.177.4"}"#.write(to: manifest, atomically: true, encoding: .utf8)
+
+        let npm = directory.appendingPathComponent("lib/node_modules/@openai/codex")
+        let entry = npm.appendingPathComponent("bin/codex.js")
+        try makeExecutable(entry)
+        let path = directory.appendingPathComponent("codex")
+        try FileManager.default.createSymbolicLink(at: path, withDestinationURL: entry)
+        func preferred(_ version: String) throws -> String? {
+            let metadata = ["name": "@openai/codex", "version": version]
+            try JSONEncoder().encode(metadata).write(to: npm.appendingPathComponent("package.json"))
+            return Toolchain.preferredCodex(onPath: path.path, applications: [app])
+        }
+        XCTAssertEqual(try preferred("0.170.0"), bundled.path)
+        XCTAssertEqual(try preferred("0.177.4"), path.path)
+        XCTAssertEqual(try preferred("0.177.10"), path.path)
+        XCTAssertEqual(try preferred("unknown"), path.path)
+        XCTAssertEqual(Toolchain.preferredCodex(onPath: nil, applications: [app]), bundled.path)
+        let wrapper = directory.appendingPathComponent("custom/codex")
+        try makeExecutable(wrapper)
+        XCTAssertEqual(Toolchain.preferredCodex(onPath: wrapper.path, applications: [app]), wrapper.path)
+        try FileManager.default.removeItem(at: bundled)
+        XCTAssertEqual(try preferred("0.170.0"), path.path)
     }
 
     func testFinderLaunchPassesShellProxiesToChildProcess() throws {

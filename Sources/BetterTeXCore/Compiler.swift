@@ -1,8 +1,13 @@
+import CoreGraphics
 import Foundation
 
 public struct BuildResult {
     public let root: URL
+    /// The stable preview lives next to its matching SyncTeX data.
     public let pdf: URL
+    public var projectPDF: URL { root.deletingPathExtension().appendingPathExtension("pdf") }
+    /// A valid preview is still usable when the project copy cannot be updated.
+    public let pdfWriteError: String?
     public let engine: TeXEngine
     public let succeeded: Bool
     public let log: String
@@ -64,7 +69,7 @@ public struct BuildState {
                            ".nav", ".snm", ".vrb", ".idx", ".ind", ".ilg", ".glo", ".gls", ".glg", ".ist", ".brf", ".thm",
                            ".synctex.gz", ".synctex", ".xdv", ".dvi", ".pdf"]
     /// Folders inside the output directory that are not TeX's.
-    static let foreign: Set<String> = ["preview", "overleaf-base", "last-good"]
+    static let foreign: Set<String> = ["preview", "overleaf-base", "last-good", "pdf-backups"]
     let output: URL
     var saved: URL { output.appendingPathComponent("last-good", isDirectory: true) }
     public init(output: URL) { self.output = output }
@@ -102,6 +107,59 @@ public struct BuildState {
         try? manager.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? manager.removeItem(at: target)
         try? manager.copyItem(at: source, to: target)
+    }
+}
+
+/// Only publish a completed document. Keep TeX's working PDF private until all passes succeed.
+enum ProjectPDF {
+    static func replace(_ target: URL, from source: URL) throws {
+        let manager = FileManager.default
+        // Stage the copy on the same volume. A failed copy or rename leaves the old PDF intact.
+        let staged = source.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).tmp")
+        defer { try? manager.removeItem(at: staged) }
+        try manager.copyItem(at: source, to: staged)
+        guard rename(staged.path, target.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    }
+
+    static func publish(_ source: URL, to target: URL, project: URL, previous: URL) throws -> URL? {
+        let manager = FileManager.default
+        let base = project.resolvingSymlinksInPath().path + "/"
+        let path = target.resolvingSymlinksInPath().path
+        if path.hasPrefix(base), let link = OverleafLink.load(project: project),
+           link.base[String(path.dropFirst(base.count)).precomposedStringWithCanonicalMapping] != nil {
+            throw BetterTeXError.message(L10n.tr("同名 PDF 是 Overleaf 的同步文件，已保留原件。"))
+        }
+        var backup: URL?
+        // A URL may cache attributes from a previous build. Inspect the directory entry
+        // itself, including a dangling link, just before replacing it.
+        var file = stat()
+        if lstat(target.path, &file) == 0 {
+            guard file.st_mode & S_IFMT == S_IFREG else {
+                throw BetterTeXError.message(L10n.tr("同名路径不是普通文件，已跳过写入。"))
+            }
+            if manager.contentsEqual(atPath: target.path, andPath: source.path) { return nil }
+            guard manager.isWritableFile(atPath: target.path) else { throw CocoaError(.fileWriteNoPermission) }
+            // An imported PDF (e.g. the background in an annotated document) is a source file.
+            let recorder = source.deletingPathExtension().appendingPathExtension("fls")
+            if let records = try? String(contentsOf: recorder, encoding: .utf8),
+               records.split(whereSeparator: \.isNewline).contains(where: { line in
+                   guard line.hasPrefix("INPUT "), line.lowercased().hasSuffix(".pdf") else { return false }
+                   let input = URL(fileURLWithPath: String(line.dropFirst(6)), relativeTo: target.deletingLastPathComponent())
+                   return input.resolvingSymlinksInPath().path == path
+               }) {
+                throw BetterTeXError.message(L10n.tr("文档引用了同名 PDF，已保留原件。"))
+            }
+            // Preserve pre-existing exports and annotations made outside BetterTeX.
+            if !manager.contentsEqual(atPath: target.path, andPath: previous.path) {
+                let folder = source.deletingLastPathComponent().appendingPathComponent("pdf-backups/\(UUID().uuidString)")
+                try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+                let copy = folder.appendingPathComponent(target.lastPathComponent)
+                try manager.copyItem(at: target, to: copy)
+                backup = copy
+            }
+        } else if errno != ENOENT { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        try replace(target, from: source)
+        return backup
     }
 }
 
@@ -162,19 +220,37 @@ public final class TeXCompiler {
                 if status == 0 { try execute(executable, args) }
             }
         }
-        let succeeded = status == 0 && FileManager.default.fileExists(atPath: pdf.path)
+        let succeeded = status == 0 && !log.contains("No pages of output.") &&
+            (CGPDFDocument(pdf as CFURL)?.numberOfPages ?? 0) > 0
         let previewDirectory = output.appendingPathComponent("preview", isDirectory: true)
         let previewPDF = previewDirectory.appendingPathComponent(basename + ".pdf")
+        var pdfWriteError: String?
         if succeeded {
             try FileManager.default.createDirectory(at: previewDirectory, withIntermediateDirectories: true)
-            for suffix in [".pdf", ".synctex.gz", ".synctex"] {
+            for suffix in [".synctex.gz", ".synctex", ".pdf"] {
                 let source = output.appendingPathComponent(basename + suffix)
                 let target = previewDirectory.appendingPathComponent(basename + suffix)
-                if FileManager.default.fileExists(atPath: source.path) { BuildState.copy(source, to: target) }
+                if FileManager.default.fileExists(atPath: source.path) { try ProjectPDF.replace(target, from: source) }
                 else if FileManager.default.fileExists(atPath: target.path) { try FileManager.default.removeItem(at: target) }
+            }
+            let target = root.deletingPathExtension().appendingPathExtension("pdf")
+            let previous = state.saved.appendingPathComponent(pdf.lastPathComponent)
+            func report(_ message: String) {
+                log += "\n\(message)\n"
+                onOutput?("\n\(message)\n")
+            }
+            do {
+                if let backup = try ProjectPDF.publish(pdf, to: target, project: project, previous: previous) {
+                    report(L10n.tr("原 PDF 已备份到 \(backup.path)"))
+                }
+                report("PDF → \(target.path)")
+            } catch {
+                let message = L10n.tr("预览已更新，但无法写入 \(target.lastPathComponent)。\(error.localizedDescription)")
+                pdfWriteError = message
+                report(message)
             }
             state.keep(); kept = true
         }
-        return BuildResult(root: root, pdf: previewPDF, engine: engine, succeeded: succeeded, log: log, seconds: Date().timeIntervalSince(started))
+        return BuildResult(root: root, pdf: previewPDF, pdfWriteError: pdfWriteError, engine: engine, succeeded: succeeded, log: log, seconds: Date().timeIntervalSince(started))
     }
 }

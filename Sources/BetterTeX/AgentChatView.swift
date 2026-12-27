@@ -7,10 +7,14 @@ final class AgentChatView: NSView {
     let provider: AgentProvider
     private var name: String { provider.rawValue }
     private enum Entry {
-        case user(String)
+        case user(String, [ComposerImage.Preview] = [])
         case item(CodexItem)
         case status(String, failed: Bool)
     }
+    var onAnswer: ((AgentQuestion, String) -> [String])?
+    var onContinueReply: (() -> Void)?
+    private var continueButton: ActionButton?
+    private weak var selectedCard: QuestionCard?
     var onOpenFile: ((URL) -> Void)?
     /// A source line or PDF page the agent linked to in a reply.
     var onOpenLocation: ((AgentLocation) -> Void)?
@@ -64,11 +68,13 @@ final class AgentChatView: NSView {
     private var openTurns = Set<Int>()
     private var cardAll = Set<Int>(), cardClosed = Set<Int>(), cardFiles = Set<String>()
     private var notices = Set<String>()
+    private var questionRows = Set<String>()
     /// Identity of the turn in flight, and how to cancel it.
     private var turn: AnyObject?
     private var cancelTurn: (() -> Void)?
     private var turnNumber = 0
     private var started = Date()
+    private var lastUpdate = Date()
     private var ticker: Timer?
     /// What the agent is doing right now; the working row shows it with the elapsed time.
     private var activity = "" { didSet { refreshWorking() } }
@@ -87,6 +93,8 @@ final class AgentChatView: NSView {
         scroll.translatesAutoresizingMaskIntoConstraints = false; addSubview(scroll)
         let spinner = NSProgressIndicator(); spinner.style = .spinning; spinner.controlSize = .small; spinner.startAnimation(nil)
         let stop = ActionButton(L10n.tr("停止"), symbol: "stop.fill", style: .tinted) { [weak self] in self?.stop() }
+        workingLabel.lineBreakMode = .byTruncatingTail
+        workingLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         working.setViews([spinner, workingLabel, NSView(), stop], in: .leading); working.spacing = 8; working.alignment = .centerY
         NSLayoutConstraint.activate([
             scroll.topAnchor.constraint(equalTo: topAnchor), scroll.bottomAnchor.constraint(equalTo: bottomAnchor), scroll.leadingAnchor.constraint(equalTo: leadingAnchor), scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -98,8 +106,9 @@ final class AgentChatView: NSView {
 
     // MARK: Conversation
     /// Starts a turn. `display` is what the user typed; `prompt` may add file context to it.
-    @discardableResult func send(prompt: String, display: String, executable: String, directory: URL, environment: [String: String], configuration: AgentConfiguration, sandbox: CodexSandbox) -> Bool {
+    @discardableResult func send(prompt: String, display: String, executable: String, directory: URL, environment: [String: String], configuration: AgentConfiguration, sandbox: CodexSandbox, images: [ComposerImage] = []) -> Bool {
         guard !running else { return false }
+        let attachments = images.map(\.attachment)
         // All CLIs speak through the same event model.
         let token = NSObject()
         let run: (@escaping (CodexEvent) -> Void) throws -> (status: Int32, stderr: String)
@@ -108,22 +117,23 @@ final class AgentChatView: NSView {
             case .codex:
                 let request = CodexRequest(prompt: prompt, thread: thread, configuration: configuration, sandbox: sandbox, instructions: AgentInstructions.text); _ = try request.arguments()
                 let process = CodexTurn(); cancelTurn = { process.cancel() }
-                run = { try process.run(request, executable: executable, directory: directory, environment: environment, onEvent: $0) }
+                run = { try process.run(request, executable: executable, directory: directory, environment: environment, images: attachments, onEvent: $0) }
             case .claude:
                 let request = ClaudeRequest(prompt: prompt, session: thread, configuration: configuration, sandbox: sandbox, instructions: AgentInstructions.text); _ = try request.arguments()
                 let process = ClaudeTurn(); cancelTurn = { process.cancel() }
-                run = { try process.run(request, executable: executable, directory: directory, environment: environment, onEvent: $0) }
+                run = { try process.run(request, executable: executable, directory: directory, environment: environment, images: attachments, onEvent: $0) }
             case .antigravity:
                 let request = AntigravityRequest(prompt: prompt, conversation: thread, configuration: configuration, sandbox: sandbox, instructions: AgentInstructions.text)
                 _ = try request.arguments()
                 let process = AntigravityTurn(); cancelTurn = { process.cancel() }
-                run = { try process.run(request, executable: executable, directory: directory, environment: environment, onEvent: $0) }
+                run = { try process.run(request, executable: executable, directory: directory, environment: environment, images: attachments, onEvent: $0) }
             }
         } catch { append("s\(UUID().uuidString)", .status(error.localizedDescription, failed: true)); onChange?(); return false }
+        continueButton?.removeFromSuperview(); continueButton = nil
         turnNumber += 1; let number = turnNumber; turnStarted = false
         self.directory = directory
         codexHome = URL(fileURLWithPath: environment["CODEX_HOME"] ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex").path)
-        append("u\(number)", .user(display))
+        append("u\(number)", .user(display, images.map(\.preview)))
         let turn = token; self.turn = turn; setRunning(true)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Result { try run { event in
@@ -137,7 +147,7 @@ final class AgentChatView: NSView {
                 case .failure(let error): self.append("f\(number)", .status(error.localizedDescription, failed: true))
                 case .success(let outcome):
                     // A turn that ended without a completion event failed before or outside the model call.
-                    if outcome.status != 0, self.entries["d\(number)"] == nil {
+                    if outcome.status != 0, self.entries["d\(number)"] == nil, self.entries["w\(number)"] == nil {
                         let detail = outcome.stderr.components(separatedBy: "\n").last { !$0.isEmpty } ?? ""
                         self.append("f\(number)", .status(L10n.tr("\(self.name) 退出（\(outcome.status)）") + (detail.isEmpty ? "" : L10n.tr("：\(detail)")), failed: true))
                     }
@@ -148,16 +158,17 @@ final class AgentChatView: NSView {
     }
     func stop() {
         guard running, turn != nil else { return }
-        cancelTurn?(); cancelTurn = nil; turn = nil; setRunning(false)
+        cancelTurn?(); cancelTurn = nil; turn = nil; continueButton = nil; setRunning(false)
         append("f\(turnNumber)", .status(L10n.tr("已停止"), failed: false))
     }
     /// Forgets the conversation. The next prompt starts a new thread.
     func reset() {
         cancelTurn?(); cancelTurn = nil; turn = nil; thread = nil; running = false
+        continueButton = nil
         ticker?.invalidate(); ticker = nil
         usageGeneration = UUID(); readingUsage = false; usageReadPending = false; lastUsageRead = .distantPast
         contextUsage = nil; quota = nil; onUsageChange?()
-        entries.removeAll(); order.removeAll(); rows.removeAll(); expanded.removeAll(); disclosed.removeAll(); groupOf.removeAll(); groupMembers.removeAll(); notices.removeAll()
+        entries.removeAll(); order.removeAll(); rows.removeAll(); expanded.removeAll(); disclosed.removeAll(); groupOf.removeAll(); groupMembers.removeAll(); notices.removeAll(); questionRows.removeAll()
         turnIndex = 0; turnOf.removeAll(); hiddenRows.removeAll(); folded.removeAll(); openTurns.removeAll(); cardAll.removeAll(); cardClosed.removeAll(); cardFiles.removeAll(); mathWaiting.removeAll()
         stack.arrangedSubviews.forEach { stack.removeArrangedSubview($0); $0.removeFromSuperview() }
         onChange?()
@@ -199,7 +210,9 @@ final class AgentChatView: NSView {
         return seconds < 60 ? L10n.tr("\(seconds) 秒") : L10n.tr("\(seconds / 60) 分 \(seconds % 60) 秒")
     }
     private func refreshWorking() {
-        workingLabel.stringValue = running ? "\(activity)  \(elapsed)" : activity
+        let waiting = provider == .antigravity && Date().timeIntervalSince(lastUpdate) >= 30
+        let state = waiting ? L10n.tr("暂未收到新内容，仍在等待…") : activity
+        workingLabel.stringValue = running ? "\(state)  \(elapsed)" : activity
         if running { refreshContextUsage() }
     }
     func configureUsage(environment: [String: String]) {
@@ -234,17 +247,24 @@ final class AgentChatView: NSView {
         if finished { finishTurn(turnIndex, duration: elapsed) }
         ticker?.invalidate(); ticker = nil
         if value {
-            started = Date(); activity = L10n.tr("\(name) 正在工作…")
+            started = Date(); lastUpdate = started
+            activity = provider == .antigravity ? L10n.tr("正在连接 Antigravity…") : L10n.tr("\(name) 正在工作…")
             ticker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refreshWorking() }
         }
         if value { if working.superview == nil { stack.addArrangedSubview(working); working.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -Self.inset * 2).isActive = true } }
-        else { stack.removeArrangedSubview(working); working.removeFromSuperview() }
+        else {
+            stack.removeArrangedSubview(working); working.removeFromSuperview()
+            if let continueButton { stack.addArrangedSubview(continueButton) }
+        }
         onChange?(); scrollToEnd()
     }
     private func handle(_ event: CodexEvent, turn number: Int) {
+        lastUpdate = Date()
         switch event {
         case .threadStarted(let id): thread = id; refreshContextUsage(force: true)
-        case .turnStarted: turnStarted = true
+        case .turnStarted:
+            turnStarted = true
+            if provider == .antigravity { activity = L10n.tr("正在等待回复…") }
         case .item(let item):
             if item.kind == .notice {
                 guard notices.insert(item.text).inserted else { return }
@@ -259,6 +279,17 @@ final class AgentChatView: NSView {
         case .turnCompleted(let input, let output):
             func short(_ value: Int) -> String { value >= 1000 ? String(format: "%.1fk", Double(value) / 1000) : "\(value)" }
             append("d\(number)", .status(L10n.tr("完成 · \(elapsed) · 输入 \(short(input)) / 输出 \(short(output)) tokens"), failed: false))
+        case .turnWaiting:
+            append("w\(number)", .status(L10n.tr("Antigravity 正在等你回答。"), failed: false))
+        case .turnInterrupted(let message):
+            append("d\(number)", .status(message, failed: true))
+            guard let id = thread, onContinueReply != nil else { break }
+            let button = ActionButton(L10n.tr("继续回复"), symbol: "arrow.right.circle", style: .tinted) { [weak self] in
+                guard let self, !self.running, self.turnNumber == number, self.thread == id else { return }
+                self.onContinueReply?()
+            }
+            button.toolTip = L10n.tr("在原会话中只读续答，不重复执行任务")
+            continueButton = button
         case .turnFailed(let message): append("d\(number)", .status(message, failed: true))
         case .contextUsage(let update): contextUsage = update?.merging(contextUsage); onUsageChange?()
         case .rateLimits(let snapshot): quota = snapshot; onUsageChange?()
@@ -267,7 +298,7 @@ final class AgentChatView: NSView {
 
     // MARK: Rows
     private func groupable(_ entry: Entry) -> Bool {
-        guard case .item(let item) = entry else { return false }
+        guard case .item(let item) = entry, item.questions.isEmpty else { return false }
         return [.toolCall, .webSearch, .command, .fileChange, .reasoning].contains(item.kind)
     }
     private func append(_ key: String, _ entry: Entry) {
@@ -315,12 +346,17 @@ final class AgentChatView: NSView {
         var rowKeys: [String] = []
         for key in keys { let row = groupOf[key] ?? key; if !rowKeys.contains(row) { rowKeys.append(row) } }
         let reply = keys.last { if case .item(let item)? = entries[$0] { return item.kind == .message }; return false }
+        let interrupted = keys.contains { key in
+            if case .status(_, true)? = entries[key] { return true }
+            return false
+        }
         var steps: [String] = [], tooltip: String?, done: String?
-        for key in rowKeys where key != reply {
+        for key in rowKeys where key != reply && !questionRows.contains(key) {
             switch entries[key] {
             case .user?: continue
             case .status(let text, let failed)?:
                 if !failed, key.hasPrefix("d") { done = key; tooltip = text }
+            case .item(let item)? where interrupted && item.kind == .message: continue
             default: steps.append(key)
             }
         }
@@ -816,6 +852,75 @@ final class AgentChatView: NSView {
         }
         return result
     }
+    private func reply(_ item: CodexItem, key: String) -> NSView {
+        let body = item.text.trimmingCharacters(in: .newlines)
+        // Avoid flashing half-written choices while the CLI is streaming text deltas.
+        guard item.status == .done else { return rich(body) }
+        let parts = AgentQuestion.parts(in: body)
+        if parts.count == 1, case .text = parts.first { return rich(body) }
+        questionRows.insert(key)
+        return column(parts.map { part in
+            switch part {
+            case .text(let text): return rich(text)
+            case .question(let question): return questionCard(question)
+            }
+        }, spacing: 10)
+    }
+    private final class QuestionCard: Chip {
+        var options: [(answer: String, tile: Chip, arrow: NSImageView)] = []
+        func mark(_ answers: [String]) {
+            for (answer, tile, arrow) in options {
+                let selected = answers.contains(answer)
+                tile.fill = selected ? Theme.accent.withAlphaComponent(0.10) : Theme.card
+                tile.border = selected ? Theme.accent.withAlphaComponent(0.6) : Theme.hairline
+                arrow.image = Theme.symbol(selected ? "checkmark" : "arrow.down.left", size: 10, weight: .semibold)
+                arrow.contentTintColor = selected ? Theme.accent : Theme.muted
+                tile.subviews.first?.setAccessibilitySelected(selected)
+            }
+        }
+    }
+    func clearChoices() {
+        selectedCard?.mark([]); selectedCard = nil
+    }
+    private func questionCard(_ question: AgentQuestion) -> NSView {
+        let card = QuestionCard(fill: Theme.fillSoft, radius: 12, border: Theme.hairline)
+        let title = wrapped(markdown("**" + question.title + "**", size: 13.5))
+        let icon = NSImageView(image: Theme.symbol("questionmark.circle.fill", size: 15) ?? NSImage())
+        icon.contentTintColor = Theme.accent; icon.size(17, 17)
+        let heading = NSStackView(views: [icon, title]); heading.spacing = 7; heading.alignment = .top
+        heading.distribution = .fill
+        var rows: [NSView] = [heading]
+        for (index, option) in question.options.enumerated() {
+            let label = markdown(option.label)
+            let number = Theme.label(String(index + 1), size: 11.5, color: Theme.accent, weight: .semibold)
+            number.alignment = .center; number.size(17, nil)
+            let arrow = NSImageView(image: Theme.symbol("arrow.down.left", size: 10) ?? NSImage())
+            arrow.contentTintColor = Theme.muted; arrow.size(12, 14)
+            var lines: [NSView] = [wrapped(label, selectable: false)]
+            if !option.detail.isEmpty { lines.append(wrapped(markdown(option.detail, size: 12, color: Theme.muted), selectable: false)) }
+            let body = column(lines, spacing: 3)
+            let line = NSStackView(views: [number, body, arrow])
+            line.spacing = 8; line.alignment = .centerY; line.distribution = .fill
+            let button = RowButton(height: 34) { [weak self, weak card] in
+                guard let self, let card, let onAnswer = self.onAnswer else { return }
+                let selected = onAnswer(question, label.string)
+                self.clearChoices()
+                card.mark(selected); self.selectedCard = card
+            }
+            button.setAccessibilityLabel([label.string, option.detail].filter { !$0.isEmpty }.joined(separator: ", "))
+            button.toolTip = L10n.tr("填入输入框，可编辑后发送")
+            button.pin(line, inset: 8)
+            let tile = Chip(fill: Theme.card, radius: 8, border: Theme.hairline)
+            tile.layer?.masksToBounds = true; tile.pin(button); rows.append(tile)
+            card.options.append((label.string, tile, arrow))
+        }
+        if !question.options.isEmpty {
+            let help = question.multiple ? L10n.tr("可多选，也可直接输入回复") : L10n.tr("点选后可编辑，也可直接输入回复")
+            rows.append(wrapped(plain(help, size: 11.5, color: Theme.muted), selectable: false))
+        }
+        card.pin(column(rows, spacing: 7), inset: 10)
+        return card
+    }
     /// Message text with fenced code blocks set apart and Markdown headings shown bold.
     private func rich(_ text: String) -> NSView {
         let parts = text.components(separatedBy: "```")
@@ -841,16 +946,11 @@ final class AgentChatView: NSView {
     }
     private func timelineRow(for key: String, _ entry: Entry) -> NSView? {
         switch entry {
-        case .status: return nil
-        case .user(let text):
-            let bubble = Chip(fill: Theme.fillSoft, radius: 8, border: Theme.adaptive(0x3C3C43, 0xFFFFFF, lightAlpha: 0.16, darkAlpha: 0.12))
-            let label = wrapped(prompt(text)); label.translatesAutoresizingMaskIntoConstraints = false; bubble.addSubview(label)
-            NSLayoutConstraint.activate([label.topAnchor.constraint(equalTo: bubble.topAnchor, constant: 8), label.bottomAnchor.constraint(equalTo: bubble.bottomAnchor, constant: -8), label.leadingAnchor.constraint(equalTo: bubble.leadingAnchor, constant: 10), label.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: -10)])
-            bubble.setAccessibilityLabel(L10n.tr("你：\(text)")); return bubble
+        case .status, .user: return nil
         case .item(let item):
             let running = item.status == .running
             switch item.kind {
-            case .message: return rich(item.text.trimmingCharacters(in: .newlines))
+            case .message: return reply(item, key: key)
             case .reasoning:
                 let font = NSFontManager.shared.convert(NSFont.systemFont(ofSize: 12), toHaveTrait: .italicFontMask)
                 let lines = item.text.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\n")
@@ -917,21 +1017,36 @@ final class AgentChatView: NSView {
         }
     }
     private func row(for key: String, _ entry: Entry) -> NSView {
+        if case .item(let item) = entry, !item.questions.isEmpty {
+            questionRows.insert(key)
+            return column(item.questions.map(questionCard), spacing: 10)
+        }
         if provider != .codex, let view = timelineRow(for: key, entry) { return view }
         switch entry {
-        case .user(let text):
+        case .user(let text, let previews):
+            let label = wrapped(prompt(text))
+            let body: NSView = previews.isEmpty ? label : column([AgentImageStrip(previews: previews), label])
+            if provider != .codex {
+                let bubble = Chip(fill: Theme.fillSoft, radius: 8, border: Theme.adaptive(0x3C3C43, 0xFFFFFF, lightAlpha: 0.16, darkAlpha: 0.12))
+                bubble.pin(body, inset: 9)
+                bubble.setAccessibilityLabel(L10n.tr("你：\(text)")); return bubble
+            }
             let bubble = Chip(fill: Theme.accent.withAlphaComponent(0.18), radius: 12)
-            let label = wrapped(prompt(text)); label.translatesAutoresizingMaskIntoConstraints = false; bubble.addSubview(label)
-            NSLayoutConstraint.activate([label.topAnchor.constraint(equalTo: bubble.topAnchor, constant: 7), label.bottomAnchor.constraint(equalTo: bubble.bottomAnchor, constant: -7), label.leadingAnchor.constraint(equalTo: bubble.leadingAnchor, constant: 11), label.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: -11)])
+            body.translatesAutoresizingMaskIntoConstraints = false; bubble.addSubview(body)
+            NSLayoutConstraint.activate([body.topAnchor.constraint(equalTo: bubble.topAnchor, constant: 7), body.bottomAnchor.constraint(equalTo: bubble.bottomAnchor, constant: -7), body.leadingAnchor.constraint(equalTo: bubble.leadingAnchor, constant: 11), body.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: -11)])
             let spacer = NSView(); spacer.setContentHuggingPriority(.init(1), for: .horizontal)
             let line = NSStackView(views: [spacer, bubble]); line.alignment = .top
+            if !previews.isEmpty {
+                line.spacing = 0; line.distribution = .fill
+                bubble.widthAnchor.constraint(equalTo: line.widthAnchor, multiplier: 0.88).isActive = true
+            }
             spacer.widthAnchor.constraint(greaterThanOrEqualTo: line.widthAnchor, multiplier: 0.12).isActive = true
             bubble.setAccessibilityLabel(L10n.tr("你：\(text)")); return line
         case .status(let text, let failed):
             return wrapped(plain(text, size: 11.5, color: failed ? Theme.red : Theme.faint), selectable: failed)
         case .item(let item):
             switch item.kind {
-            case .message: return rich(item.text.trimmingCharacters(in: .newlines))
+            case .message: return reply(item, key: key)
             case .reasoning: return wrapped(markdown(item.text.trimmingCharacters(in: .whitespacesAndNewlines), size: 12, color: Theme.muted))
             case .notice: return wrapped(plain(item.text, size: 11.5, color: Theme.orange))
             case .webSearch, .toolCall:

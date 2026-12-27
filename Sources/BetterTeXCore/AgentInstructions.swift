@@ -13,6 +13,10 @@ public enum AgentInstructions {
     editor and scrolls the PDF to the matching spot. To point at a page of the compiled PDF, link it as \
     [page 3](pdf:3). In a final summary, cite the location of each change.
 
+    This is a non-interactive CLI turn. If you need the user to choose, ask in your final reply and wait \
+    for the next message. Put the question on its own line ending in a question mark, followed by one \
+    numbered option per line. Use a short label and optionally an em dash followed by an explanation.
+
     Do not edit or commit compiled output (.pdf, .aux, .log, .synctex.gz, .fdb_latexmk); BetterTeX regenerates it.
     """
 

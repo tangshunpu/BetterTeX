@@ -169,6 +169,7 @@ public enum OverleafFiles {
     /// Path → content hash for every syncable file below `root`.
     public static func scan(_ root: URL) -> [String: String] {
         var result: [String: String] = [:]
+        let tracked = OverleafLink.load(project: root)?.base ?? [:]
         let base = root.standardizedFileURL.resolvingSymlinksInPath().path
         guard let iterator = FileManager.default.enumerator(at: URL(fileURLWithPath: base), includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]) else { return result }
         var compiled: Set<String> = []  // "dir/name" stems that LaTeX left a run record for
@@ -178,6 +179,12 @@ public enum OverleafFiles {
             let relative = String(path.dropFirst(base.count + 1))
             if let stem = compiledStem(relative) { compiled.insert(stem.precomposedStringWithCanonicalMapping) }
             if isIgnored(relative) { if (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile != true { iterator.skipDescendants() }; continue }
+            // BetterTeX keeps run records hidden. Ignore its exported copy, retaining
+            // independent PDF figures and files already tracked by the remote project.
+            if url.pathExtension.lowercased() == "pdf", tracked[relative.precomposedStringWithCanonicalMapping] == nil {
+                let preview = url.deletingLastPathComponent().appendingPathComponent(".bettertex/preview").appendingPathComponent(url.lastPathComponent)
+                if FileManager.default.contentsEqual(atPath: path, andPath: preview.path) { continue }
+            }
             guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]), values.isRegularFile == true, (values.fileSize ?? 0) <= 50_000_000,
                   let data = try? Data(contentsOf: url) else { continue }
             result[relative.precomposedStringWithCanonicalMapping] = hash(data)

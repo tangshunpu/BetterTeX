@@ -77,6 +77,9 @@ public enum AgentTranscript {
         guard let id = raw["id"] as? String, let type = raw["type"] as? String else { return nil }
         let failed = ["failed", "declined"].contains(raw["status"] as? String ?? "")
         switch type {
+        case "RequestUserInput", "UserInputRequest":
+            let questions = AgentQuestion.parse(raw)
+            return questions.isEmpty ? nil : CodexItem(id: id, kind: .toolCall, text: type, questions: questions)
         case "AgentMessage":
             let text = texts(raw["content"]); return text.isEmpty ? nil : CodexItem(id: id, kind: .message, text: text)
         case "Reasoning":

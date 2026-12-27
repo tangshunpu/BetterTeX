@@ -31,7 +31,7 @@
 - 🪶 **只有 2.8 MB。** 整个应用的安装包只有 2.8 MB：原生 Swift + AppKit + PDFKit，没有 Electron，也不捆绑浏览器。
 - 🧭 **看得见的文档结构。** 章节、图片和表格在编辑器正文和行号栏里都有标记，文件列表下方有对应的大纲。
 - 🔍 **词级 diff。** 悬停行号栏的改动条，逐词看到改了什么；点击查看完整详情。
-- ⚡ **智能编译。** 实时编译会等一次有意义的编辑完成后再触发，环境没写完不会白白构建。
+- ⚡ **智能编译。** 实时编译会等一次有意义的编辑完成后再触发。编译成功后更新主 `.tex` 文件旁的同名 PDF，失败时保留上次成功的版本。
 - 🤖 **会指路的 Agent。** Codex、Claude Code 和 Antigravity 的回复会排版 LaTeX，并给出可跳转的源码行和 PDF 页码。
 
 | | |
@@ -40,7 +40,7 @@
 | ⚡ **实时预览** | latexmk、pdfLaTeX、XeLaTeX、LuaLaTeX 自动编译；按住 `⌘` 点击即可在源码与 PDF 之间双向跳转，精确到词 |
 | 🗂️ **项目主页** | 本机和 Overleaf 项目在同一张可搜索的列表里，点一下就打开 |
 | 🍃 **Overleaf 同步** | 实时或定时同步，协作者光标与评论 |
-| 🤖 **Agent** | Codex、Claude Code 和 Antigravity CLI 的原生对话界面，支持查看 diff 和恢复会话 |
+| 🤖 **Agent** | 用标签切换并行运行的 Codex、Claude Code 和 Antigravity 会话，支持粘贴图片、点选回答和调整模型支持的思考强度 |
 | 🔀 **Git** | 不离开窗口就能拉取、提交和推送 |
 | 🖼️ **快速插入** | 拖入或粘贴图片，自动生成 `figure` 环境 |
 | 🪶 **原生** | Swift + AppKit + PDFKit，没有 Electron，安装包只有 2.8 MB |
@@ -66,8 +66,8 @@
 
 还需要本机装有 TeX 发行版，例如 [MacTeX](https://www.tug.org/mactex/) 或 [TinyTeX](https://yihui.org/tinytex/)。Agent 面板可选，使用你 Mac 上的 [Codex CLI](https://github.com/openai/codex)、[Claude Code](https://claude.com/claude-code) 或 [Antigravity CLI](https://antigravity.google/docs/cli/getting-started/)。
 
-- **Codex** 的模型菜单支持 GPT-6.3-Astra（`gpt-6.3-astra`）。思考强度跟随本机 CLI 缓存，包括可用时的 `persistent`。实际访问权限由账号决定。
-- **Antigravity** 需要单独安装最新版 CLI。在终端运行一次 `agy` 登录，再到「工作区 → 本机工具」点「重新检测」。Antigravity 标签从 `agy models` 读取模型，后续消息按会话 ID 续聊。
+- **Codex** 支持 GPT-6.3-Astra（`gpt-6.3-astra`）和本机缓存列出的思考强度，包括可用时的 `persistent`。旧版 CLI 可能无法使用菜单里列出的模型。BetterTeX 会在 npm 安装的 Codex 和 ChatGPT 桌面应用附带的 CLI 之间选用较新版本，保留自定义启动脚本。可在「工作区 → 本机工具」查看实际路径。
+- **Antigravity** 需要单独安装 [Antigravity CLI](https://antigravity.google/docs/cli/getting-started/)。旧版 IDE 的 `agy` 快捷方式只能启动编辑器。在终端运行 `agy models` 验证安装，若提示登录则运行 `agy`。BetterTeX 会检查 `~/.local/bin/agy`，自定义安装后可在「工作区 → 本机工具」点「重新检测」。
 
 **Agent 网络连接。** BetterTeX 将登录 shell 中已有的代理环境变量传给本机 CLI；没有配置代理变量时保持直连。应用不修改系统或 CLI 的代理设置，也不内置代理地址。修改 shell 配置后，在「工作区 → 本机工具」中点「重新检测」，再重试消息。
 

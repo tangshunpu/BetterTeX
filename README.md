@@ -31,7 +31,7 @@ Word-level jumps between source and PDF, in a **2.8 MB** download.
 - 🪶 **2.8 MB.** The whole app is a 2.8 MB download — native Swift + AppKit + PDFKit, no Electron and no bundled browser.
 - 🧭 **Structure you can see.** Sections, figures and tables are marked in the editor and gutter, with a matching outline under the file list.
 - 🔍 **Word-level diff.** Hover the gutter change strip to see exactly which words changed; click for the full detail.
-- ⚡ **Smart compile.** Live compile waits until an edit is finished and meaningful, so half-typed environments do not trigger a build.
+- ⚡ **Smart compile.** Live compile waits for a meaningful edit. A successful build updates the PDF beside your main `.tex` file. A failed build keeps the last good PDF.
 - 🤖 **Agents that point at your paper.** Codex, Claude Code, and Antigravity replies typeset LaTeX and link to source lines and PDF pages you can jump to.
 
 | | |
@@ -40,7 +40,7 @@ Word-level jumps between source and PDF, in a **2.8 MB** download.
 | ⚡ **Live preview** | Auto-compile with latexmk, pdfLaTeX, XeLaTeX or LuaLaTeX; `⌘`-click to jump between source and PDF, accurate to the word |
 | 🗂️ **Project home** | Local and Overleaf projects in one searchable list — click to open |
 | 🍃 **Overleaf sync** | Real-time or interval sync, collaborator cursors, comments |
-| 🤖 **Agents** | Native chats with Codex, Claude Code, and Antigravity CLI, with diffs and session resumption |
+| 🤖 **Agents** | Run Codex, Claude Code and Antigravity chats side by side in tabs. Paste images, pick answers and adjust reasoning effort on supported models |
 | 🔀 **Git** | Pull, commit and push without leaving the window |
 | 🖼️ **Quick insert** | Drop or paste an image and get a ready-made `figure` |
 | 🪶 **Native** | Swift + AppKit + PDFKit. No Electron — a 2.8 MB download |
@@ -66,8 +66,8 @@ Sign in to Overleaf in a dedicated window. Once signed in, your Overleaf project
 
 You also need a TeX distribution such as [MacTeX](https://www.tug.org/mactex/) or [TinyTeX](https://yihui.org/tinytex/). The optional agent panel uses your local [Codex CLI](https://github.com/openai/codex), [Claude Code](https://claude.com/claude-code), or [Antigravity CLI](https://antigravity.google/docs/cli/getting-started/).
 
-- **Codex** offers GPT-6.3-Astra (`gpt-6.3-astra`) in the model menu. Reasoning levels follow the local CLI cache, including `persistent` when available. Access depends on your account.
-- **Antigravity** requires the `agy` executable. Install the latest CLI, run `agy` once in a terminal to sign in, then choose **Workspace → Local Tools → Detect Again**. The Antigravity tab loads models from `agy models` and resumes the current conversation by ID.
+- **Codex** offers GPT-6.3-Astra (`gpt-6.3-astra`) and reasoning levels from the local CLI cache, including `persistent` when available. An older CLI may reject a model listed in the menu. BetterTeX chooses the newer of the npm CLI and the CLI bundled with the ChatGPT desktop app, while respecting custom launchers. Check the selected path in **Workspace → Local Tools**.
+- **Antigravity** requires the standalone [Antigravity CLI](https://antigravity.google/docs/cli/getting-started/). The old IDE shortcut named `agy` only launches the editor. Run `agy models` to check the installation and `agy` if prompted to sign in. BetterTeX checks `~/.local/bin/agy` automatically. For custom installations, choose **Workspace → Local Tools → Detect Again**.
 
 **Agent networking.** BetterTeX passes your login shell’s proxy environment variables to the locally installed CLIs. Without configured proxy variables, connections remain direct. It does not change system or CLI proxy settings, and no proxy address is built in. After changing your shell configuration, use **Workspace → Local Tools → Detect Again** and retry the message.
 

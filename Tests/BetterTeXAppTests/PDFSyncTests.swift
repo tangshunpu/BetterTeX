@@ -7,6 +7,65 @@ import BetterTeXCore
 /// Compiles a real document, then edits the source above a paragraph without recompiling, and checks both
 /// directions still land on the exact word.
 final class PDFSyncTests: XCTestCase {
+    @MainActor func testManualAndAutomaticBuildsUpdateTheProjectPDFAndPreviewTogether() async throws {
+        _ = NSApplication.shared
+        let tools = Toolchain.discover()
+        guard tools["pdflatex"] != nil else { throw XCTSkip("Requires a local TeX installation") }
+        let project = FileManager.default.temporaryDirectory.appendingPathComponent("PDF update \(UUID().uuidString)")
+        let folder = project.appendingPathComponent("paper")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: project) }
+        let root = folder.appendingPathComponent("my paper.tex")
+        let section = folder.appendingPathComponent("part.tex")
+        let pdf = folder.appendingPathComponent("my paper.pdf")
+        try "\\documentclass{article}\n\\begin{document}\n\\input{part}\n\\end{document}\n".write(to: root, atomically: true, encoding: .utf8)
+        let directive = "% !TeX root = my paper.tex\n"
+        try (directive + "First version").write(to: section, atomically: true, encoding: .utf8)
+        let workspace = WorkspaceController()
+        defer { workspace.shutdown(); workspace.window.close() }
+        workspace.tools = tools; workspace.project = project; workspace.openFile(section)
+        workspace.ui.autoBuildEnabled = true
+        func waitForBuild(until ready: () -> Bool = { true }) async throws {
+            for _ in 0..<500 {
+                if !workspace.building && !workspace.preparingBuild && ready() { return }
+                try await Task.sleep(nanoseconds: 40_000_000)
+            }
+            XCTFail("Build timed out")
+        }
+        func check(_ expected: String) throws {
+            XCTAssertTrue(workspace.ui.preview.pdfView.document?.string?.contains(expected) == true)
+            let preview = try XCTUnwrap(workspace.compiledPDF)
+            XCTAssertEqual(try Data(contentsOf: pdf), try Data(contentsOf: preview))
+            XCTAssertTrue(PDFDocument(url: pdf)?.string?.contains(expected) == true)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("part.pdf").path))
+            XCTAssertNil(OverleafFiles.scan(project)["paper/my paper.pdf"])
+        }
+        workspace.buildClicked()
+        try await waitForBuild()
+        try check("First version")
+        try (directive + "Second version").write(to: section, atomically: true, encoding: .utf8)
+        workspace.externalChanges()
+        try await waitForBuild { workspace.ui.preview.pdfView.document?.string?.contains("Second version") == true }
+        try check("Second version")
+        let good = try Data(contentsOf: pdf)
+        try (directive + "\\undefinedcommand").write(to: section, atomically: true, encoding: .utf8)
+        workspace.externalChanges()
+        try await waitForBuild { !workspace.buildErrors.isEmpty }
+        XCTAssertFalse(workspace.buildErrors.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: pdf), good)
+        try check("Second version")
+
+        // An external PDF at a symlink must stay intact even when the preview can advance.
+        let original = folder.appendingPathComponent("original.pdf")
+        try FileManager.default.moveItem(at: pdf, to: original)
+        try FileManager.default.createSymbolicLink(at: pdf, withDestinationURL: original)
+        try (directive + "Third version").write(to: section, atomically: true, encoding: .utf8)
+        workspace.externalChanges()
+        try await waitForBuild { workspace.ui.preview.pdfView.document?.string?.contains("Third version") == true }
+        XCTAssertEqual(try Data(contentsOf: pdf), good)
+        XCTAssertTrue(workspace.ui.status.stringValue.contains(L10n.tr("同名路径不是普通文件，已跳过写入。")))
+    }
+
     @MainActor func testSyncLandsOnTheWordAfterEditsSinceTheBuild() throws {
         let discovered = Toolchain.discover()
         guard discovered["pdflatex"] != nil, discovered["synctex"] != nil else { throw XCTSkip("Requires a local TeX installation") }

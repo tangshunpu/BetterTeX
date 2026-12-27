@@ -9,6 +9,71 @@ final class BuildStateTests: XCTestCase {
     }
     override func tearDown() { try? FileManager.default.removeItem(at: directory) }
 
+    func testProjectPDFBacksUpExternalEditsOnlyAndRejectsLinks() throws {
+        let manager = FileManager.default
+        let output = directory.appendingPathComponent(".bettertex")
+        try manager.createDirectory(at: output, withIntermediateDirectories: true)
+        let state = BuildState(output: output)
+        let target = directory.appendingPathComponent("paper.pdf")
+        let source = output.appendingPathComponent("paper.pdf")
+        let previous = state.saved.appendingPathComponent("paper.pdf")
+        func publish() throws -> URL? {
+            try ProjectPDF.publish(source, to: target, project: directory, previous: previous)
+        }
+        let notes = Data("Annotated copy".utf8)
+        try notes.write(to: target)
+        try Data("Version one".utf8).write(to: source)
+        let backup = try XCTUnwrap(publish())
+        XCTAssertEqual(try Data(contentsOf: backup), notes)
+        XCTAssertEqual(try Data(contentsOf: target), try Data(contentsOf: source))
+        state.keep()
+        XCTAssertEqual(state.files(in: state.saved), ["paper.pdf"])
+        try Data("Version two".utf8).write(to: source)
+        XCTAssertNil(try publish())
+        XCTAssertEqual(try Data(contentsOf: target), try Data(contentsOf: source))
+        let attributes = try manager.attributesOfItem(atPath: target.path)
+        XCTAssertNil(try publish())
+        let after = try manager.attributesOfItem(atPath: target.path)
+        XCTAssertEqual(attributes[.systemFileNumber] as? NSNumber, after[.systemFileNumber] as? NSNumber)
+        try manager.removeItem(at: target)
+        try manager.createSymbolicLink(at: target, withDestinationURL: backup)
+        XCTAssertThrowsError(try publish())
+        XCTAssertEqual(try Data(contentsOf: target), notes)
+        XCTAssertEqual(try manager.destinationOfSymbolicLink(atPath: target.path), backup.path)
+        try manager.removeItem(at: target)
+        let missing = directory.appendingPathComponent("missing.pdf")
+        try manager.createSymbolicLink(at: target, withDestinationURL: missing)
+        XCTAssertThrowsError(try publish())
+        XCTAssertEqual(try manager.destinationOfSymbolicLink(atPath: target.path), missing.path)
+    }
+
+    func testProjectPDFKeepsSourceFiguresAndSyncedFiles() throws {
+        let output = directory.appendingPathComponent(".bettertex")
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        let source = output.appendingPathComponent("paper.pdf")
+        let target = directory.appendingPathComponent("paper.pdf")
+        let recorder = output.appendingPathComponent("paper.fls")
+        let figure = Data("Source figure".utf8)
+        try figure.write(to: target)
+        try Data("New document".utf8).write(to: source)
+        func publish() throws -> URL? {
+            try ProjectPDF.publish(source, to: target, project: directory, previous: source)
+        }
+        try Data("INPUT ./paper.pdf\n".utf8).write(to: recorder)
+        XCTAssertThrowsError(try publish())
+        XCTAssertEqual(try Data(contentsOf: target), figure)
+        try FileManager.default.removeItem(at: recorder)
+        var link = OverleafLink(host: OverleafClient.defaultHost, projectID: "test", name: "Paper")
+        link.setBase(project: directory, path: "paper.pdf", data: figure)
+        try link.save(project: directory)
+        XCTAssertThrowsError(try publish())
+        XCTAssertEqual(try Data(contentsOf: target), figure)
+        let preview = output.appendingPathComponent("preview")
+        try FileManager.default.createDirectory(at: preview, withIntermediateDirectories: true)
+        try figure.write(to: preview.appendingPathComponent("paper.pdf"))
+        XCTAssertEqual(OverleafFiles.scan(directory)["paper.pdf"], link.base["paper.pdf"])
+    }
+
     func testRestorePutsBackGoodBuildFilesOnly() throws {
         let output = directory.appendingPathComponent(".bettertex", isDirectory: true)
         let chapters = output.appendingPathComponent("chapters", isDirectory: true)

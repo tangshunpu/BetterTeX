@@ -23,8 +23,8 @@ public struct ClaudeRequest {
         case .fullAccess: return L10n.tr("跳过所有权限确认，可运行任意命令")
         }
     }
-    /// Arguments for `claude`. The prompt travels as its own argument after `--`, never through a shell.
-    public func arguments() throws -> [String] {
+    /// Keep text-only turns on the usual argv path. Images and their prompt share one stdin message.
+    public func arguments(hasImages: Bool = false) throws -> [String] {
         guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw BetterTeXError.message(L10n.tr("请输入要发给 Claude 的内容。")) }
         var arguments = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-mode", Self.permissionMode(for: sandbox)]
         if let instructions, !instructions.isEmpty { arguments += ["--append-system-prompt", instructions] }
@@ -33,7 +33,20 @@ public struct ClaudeRequest {
             guard session.range(of: "^[A-Za-z0-9][A-Za-z0-9-]{7,63}$", options: .regularExpression) != nil else { throw BetterTeXError.message(L10n.tr("会话 ID 无效，无法继续。")) }
             arguments += ["--resume", session]
         }
-        return arguments + ["--", prompt]
+        return arguments + (hasImages ? ["--input-format", "stream-json"] : ["--", prompt])
+    }
+
+    func streamInput(images: [AgentImage]) throws -> Data? {
+        guard !images.isEmpty else { return nil }
+        var blocks: [[String: Any]] = images.map { image in
+            ["type": "image", "source": ["type": "base64", "media_type": "image/" + image.format.rawValue,
+                                         "data": image.data.base64EncodedString()]]
+        }
+        blocks.append(["type": "text", "text": prompt])
+        let message: [String: Any] = ["type": "user", "message": ["role": "user", "content": blocks]]
+        var line = try JSONSerialization.data(withJSONObject: message, options: .withoutEscapingSlashes)
+        line.append(10)
+        return line
     }
 }
 
@@ -171,6 +184,8 @@ public final class ClaudeStream {
         func string(_ key: String) -> String { input[key] as? String ?? "" }
         func lines(_ text: String, _ sign: String) -> [String] { text.isEmpty ? [] : text.components(separatedBy: "\n").map { sign + $0 } }
         switch tool {
+        case "AskUserQuestion":
+            return CodexItem(id: id, kind: .toolCall, text: tool, status: .running, questions: AgentQuestion.parse(input))
         case "Bash": return CodexItem(id: id, kind: .command, text: string("command"), status: .running)
         case "Write":
             return CodexItem(id: id, kind: .fileChange, text: L10n.tr("1 个文件"), detail: L10n.tr("写入  \(string("file_path"))"), status: .running, diff: clip(lines(string("content"), "+")))
@@ -228,14 +243,15 @@ public final class ClaudeTurn {
     public init() {}
     public func cancel() { runner.cancel() }
     /// Blocks until the turn ends. Returns the process status and the trailing non-JSON output (for error messages).
-    public func run(_ request: ClaudeRequest, executable: String, directory: URL, environment: [String: String], onEvent: @escaping (CodexEvent) -> Void) throws -> (status: Int32, stderr: String) {
+    public func run(_ request: ClaudeRequest, executable: String, directory: URL, environment: [String: String], images: [AgentImage] = [], onEvent: @escaping (CodexEvent) -> Void) throws -> (status: Int32, stderr: String) {
         let stream = ClaudeStream(root: directory.standardizedFileURL.path)
         var noise: [String] = []
         func consume(_ line: String) {
             if line.hasPrefix("{") { stream.parse(line: line).forEach(onEvent) }
             else if !line.trimmingCharacters(in: .whitespaces).isEmpty { noise.append(String(line.prefix(400))); if noise.count > 12 { noise.removeFirst() } }
         }
-        let result = try runner.run(executable, try request.arguments(), directory: directory, environment: environment, timeout: 3600,
+        let result = try runner.run(executable, request.arguments(hasImages: !images.isEmpty), directory: directory,
+                                    environment: environment, timeout: 3600, input: request.streamInput(images: images),
                                     lineBuffered: true, onOutput: consume)
         return (result.status, noise.joined(separator: "\n"))
     }

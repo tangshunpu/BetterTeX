@@ -78,6 +78,13 @@ public enum AgentHistory {
             else if let parts = message["content"] as? [[String: Any]] { text = parts.first { $0["type"] as? String == "text" }?["text"] as? String }
             if let title = text.flatMap(clean) { return title }
         }
+        // An inline image can make the very first user record larger than the bounded
+        // history scan. Keep that session resumable without decoding the entire payload.
+        if head.utf8.count >= headBytes, let last = head.split(separator: "\n").last,
+           last.contains(#""type":"user""#), last.contains(#""type":"image""#),
+           !last.contains(#""isMeta":true"#), !last.contains(#""isSidechain":true"#) {
+            return L10n.tr("图片")
+        }
         return nil
     }
 

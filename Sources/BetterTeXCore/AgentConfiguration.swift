@@ -24,7 +24,10 @@ public struct AgentModel: Equatable {
     public let id: String
     public let name: String
     public let efforts: [String]
-    public init(id: String, name: String, efforts: [String]) { self.id = id; self.name = name; self.efforts = efforts }
+    public let supportsImages: Bool?
+    public init(id: String, name: String, efforts: [String], supportsImages: Bool? = nil) {
+        self.id = id; self.name = name; self.efforts = efforts; self.supportsImages = supportsImages
+    }
 }
 
 public struct AgentConfiguration: Equatable {
@@ -60,10 +63,12 @@ public struct AgentConfiguration: Equatable {
         var visible = models.compactMap { entry -> AgentModel? in
             guard let id = entry["slug"] as? String else { return nil }
             if let visibility = entry["visibility"] as? String, visibility == "hide" { return nil }
-            let levels = entry["supported_reasoning_levels"] as? [[String: Any]]
-            let efforts = levels?.compactMap { $0["effort"] as? String }.filter(knownEfforts.contains)
+            let levels = entry["supported_reasoning_levels"] as? [Any]
+            let efforts = levels?.compactMap { ($0 as? [String: Any])?["effort"] as? String ?? $0 as? String }.filter(knownEfforts.contains)
                 ?? (id == astra.id ? astra.efforts : ["low", "medium", "high", "xhigh"])
-            return AgentModel(id: id, name: entry["display_name"] as? String ?? id, efforts: efforts)
+            let modalities = entry["input_modalities"] as? [String]
+            return AgentModel(id: id, name: entry["display_name"] as? String ?? id, efforts: efforts,
+                              supportsImages: modalities?.contains("image"))
         }
         if includeAstraFallback, !models.contains(where: { $0["slug"] as? String == astra.id }) { visible.insert(astra, at: 0) }
         return visible

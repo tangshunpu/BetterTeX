@@ -605,7 +605,8 @@ final class WorkspaceController: NSObject, NSWindowDelegate {
                         self.compiledPDF = build.pdf; self.compiledSnapshot = snapshot
                         if let pdf = report.pdf { self.ui.preview.show(pdf.data, document: pdf.document) } else { self.ui.preview.load(build.pdf) }
                         self.ui.activity = .idle
-                        self.setStatus(String(format: L10n.tr("编译完成 · %@ · %.1f s"), build.engine.rawValue, build.seconds))
+                        let summary = String(format: L10n.tr("编译完成 · %@ · %.1f s"), build.engine.rawValue, build.seconds)
+                        self.setStatus(build.pdfWriteError ?? "\(summary) · \(build.projectPDF.lastPathComponent)")
                     } else {
                         // A failed automatic build marks the errors in place; only an explicit build opens the log.
                         self.setStatus(L10n.tr("编译失败 · 保留上次预览")); self.ui.activity = .failed; if !automatic { self.ui.showOutput() }

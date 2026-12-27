@@ -67,6 +67,44 @@ final class AntigravityAgentTests: XCTestCase {
                        [.turnFailed("invalid model")])
     }
 
+    func testResultRepairsTruncatedDoneAndPreservesLongerText() {
+        let completed = CodexEvent.turnCompleted(inputTokens: 0, outputTokens: 0)
+        func finish(_ final: String) -> [CodexEvent] {
+            let stream = AntigravityStream()
+            _ = stream.parse(line: #"{"event":"step_update","step_update":{"step_type":"agent_response","step_index":1,"state":"DONE","text_delta":"第一段"}}"#)
+            XCTAssertEqual(stream.parse(line: #"{"event":"result","result":{"status":"RUNNING"}}"#), [])
+            let events = stream.parse(line: #"{"event":"result","result":{"status":"SUCCESS","response":"\#(final)"}}"#)
+            XCTAssertNil(stream.endOfStream(diagnostic: "", status: 0))
+            return events
+        }
+        XCTAssertEqual(finish("第一段和第二段"), [.item(.init(id: "step-1", kind: .message, text: "第一段和第二段")), completed])
+        XCTAssertEqual(finish("最终结论"), [.item(.init(id: "result", kind: .message, text: "最终结论")), completed])
+        XCTAssertEqual(finish("第一段 "), [completed])
+        XCTAssertEqual(finish("第一"), [.item(.init(id: "step-1", kind: .message, text: "第一段")), completed])
+    }
+
+    func testInterruptionsPreserveLastTextAndNeverReportAnEmptySuccess() {
+        let stream = AntigravityStream()
+        _ = stream.parse(line: #"{"event":"step_update","step_update":{"step_type":"agent_response","step_index":1,"state":"ACTIVE","text_delta":"前半"}}"#)
+        let events = stream.parse(line: #"{"event":"result","result":{"status":"INTERRUPTED","response":"前半段","error":{"message":"connection reset"}}}"#)
+        XCTAssertEqual(events.first, .item(.init(id: "step-1", kind: .message, text: "前半段")))
+        guard case .turnInterrupted(let reason) = events.last else { return XCTFail("Expected interrupted reply") }
+        XCTAssertTrue(reason.contains("connection reset"))
+        for payload in [#"{"status":"SUCCESS","response":"  \n"}"#, #"{"status":"ERROR","error":"unexpected EOF"}"#,
+                        #"{"status":"CANCELED"}"#] {
+            let events = AntigravityStream().parse(line: #"{"event":"result","result":\#(payload)}"#)
+            guard case .turnInterrupted = events.last else { return XCTFail("Missing interruption for \(payload)") }
+        }
+    }
+
+    func testWaitingForAnAnswerIsNotAnInterruption() {
+        let stream = AntigravityStream()
+        let question = stream.parse(line: #"{"event":"step_update","step_update":{"step_type":"tool","step_index":2,"state":"DONE","tool_name":"ask_question","tool_info":{"parameters":{"question":"哪一章？","options":["摘要","引言"]}}}}"#)
+        guard case .item(let item) = question.first else { return XCTFail("Missing question") }
+        XCTAssertEqual(item.questions.first?.options.map(\.label), ["摘要", "引言"])
+        XCTAssertEqual(stream.parse(line: #"{"event":"result","result":{"status":"WAITING"}}"#), [.turnWaiting])
+    }
+
     func testProjectHistoryOnlyResumesTheMatchingWorkspace() throws {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: home) }
@@ -98,7 +136,28 @@ final class AntigravityAgentTests: XCTestCase {
         printf '\275\240"}}'
         """#)
         XCTAssertEqual(result, [.item(.init(id: "result", kind: .message, text: "你")), .turnCompleted(inputTokens: 0, outputTokens: 0)])
+        // A warning can arrive in the middle of an NDJSON write, even in the middle of a character.
+        let interleaved = try run(#"""
+        printf '{"event":"result","result":{"status":"SUCCESS","response":"\344'
+        echo 'background warning' >&2
+        printf '\275\240"}}\n'
+        """#)
+        XCTAssertEqual(interleaved, result)
+        let long = try run(#"""
+        printf '{"event":"result","result":{"status":"SUCCESS","response":"'
+        /usr/bin/awk 'BEGIN { for (i=0; i<100000; ++i) printf "摘要" }'
+        /usr/bin/awk 'BEGIN { for (i=0; i<1000; ++i) printf "%200s\n","warning" }' >&2
+        printf '完成"}}\n'
+        """#)
+        guard case .item(let answer) = long.first else { return XCTFail("Lost a long reply") }
+        XCTAssertEqual(answer.text.utf8.count, 600_006)
+        XCTAssertTrue(answer.text.hasSuffix("摘要完成"))
         XCTAssertEqual(try run("echo 'unsupported mode' >&2"), [.turnFailed("unsupported mode")])
+        let truncated = try run(#"""
+        echo '  {"event":"init","conversation_id":"\#(conversation)","init":{}}'
+        printf '{"event":"result","result":{"status":"SUCCESS","response":"truncated'
+        """#)
+        XCTAssertEqual(truncated, [.threadStarted(conversation), .turnStarted, .turnInterrupted(L10n.tr("Antigravity 回复中断。"))])
         XCTAssertThrowsError(try run("echo 'Authentication required. Please visit the URL to log in:' >&2\nexec /bin/sleep 3")) {
             XCTAssertTrue($0.localizedDescription.contains("agy"))
         }

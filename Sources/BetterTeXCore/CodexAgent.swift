@@ -27,8 +27,10 @@ public struct CodexItem: Equatable {
     public var exitCode: Int?
     /// For file changes: unified-diff body lines, each starting with "+", "-" or a space.
     public var diff: String
-    public init(id: String, kind: Kind, text: String, detail: String = "", status: Status = .done, exitCode: Int? = nil, diff: String = "") {
+    public var questions: [AgentQuestion]
+    public init(id: String, kind: Kind, text: String, detail: String = "", status: Status = .done, exitCode: Int? = nil, diff: String = "", questions: [AgentQuestion] = []) {
         self.id = id; self.kind = kind; self.text = text; self.detail = detail; self.status = status; self.exitCode = exitCode; self.diff = diff
+        self.questions = questions
     }
 }
 
@@ -38,6 +40,8 @@ public enum CodexEvent: Equatable {
     case turnStarted
     case item(CodexItem)
     case turnCompleted(inputTokens: Int, outputTokens: Int)
+    case turnWaiting
+    case turnInterrupted(String)
     case turnFailed(String)
     case contextUsage(AgentContextUsage?)
     case rateLimits(AgentQuotaSnapshot)
@@ -75,7 +79,14 @@ public enum CodexEvent: Equatable {
                 return "\(kind)  \(change["path"] as? String ?? "")"
             }
             return CodexItem(id: id, kind: .fileChange, text: L10n.tr("\(changes.count) 个文件"), detail: changes.joined(separator: "\n"), status: status)
-        case "mcp_tool_call": return CodexItem(id: id, kind: .toolCall, text: [raw["server"] as? String, raw["tool"] as? String].compactMap { $0 }.joined(separator: " · "), status: status)
+        case "request_user_input", "user_input_request":
+            let questions = AgentQuestion.parse(raw)
+            guard !questions.isEmpty else { return nil }
+            return CodexItem(id: id, kind: .toolCall, text: type, status: status, questions: questions)
+        case "mcp_tool_call":
+            let tool = raw["tool"] as? String
+            let questions = tool == "request_user_input" ? AgentQuestion.parse(raw["arguments"] as? [String: Any] ?? [:]) : []
+            return CodexItem(id: id, kind: .toolCall, text: [raw["server"] as? String, tool].compactMap { $0 }.joined(separator: " · "), status: status, questions: questions)
         case "web_search": return CodexItem(id: id, kind: .webSearch, text: raw["query"] as? String ?? "", status: status)
         case "todo_list":
             let lines = (raw["items"] as? [[String: Any]] ?? []).map { ($0["completed"] as? Bool == true ? "☑ " : "☐ ") + ($0["text"] as? String ?? "") }
@@ -106,7 +117,7 @@ public struct CodexRequest {
         self.prompt = prompt; self.thread = thread; self.configuration = configuration; self.sandbox = sandbox; self.instructions = instructions
     }
     /// Arguments for `codex`. The prompt travels as its own argument after `--`, never through a shell.
-    public func arguments() throws -> [String] {
+    public func arguments(imageURLs: [URL] = []) throws -> [String] {
         guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw BetterTeXError.message(L10n.tr("请输入要发给 Codex 的内容。")) }
         var arguments = ["exec"]
         if let thread {
@@ -116,6 +127,7 @@ public struct CodexRequest {
         arguments += ["--json", "--skip-git-repo-check", "-c", "sandbox_mode=\"\(sandbox.rawValue)\""]
         if let instructions, !instructions.isEmpty { arguments += ["-c", "developer_instructions=" + AgentInstructions.toml(instructions)] }
         arguments += try configuration.arguments(for: .codex)
+        for url in imageURLs { arguments += ["--image", url.path] }
         arguments.append("--")
         if let thread { arguments.append(thread) }
         arguments.append(prompt)
@@ -130,14 +142,16 @@ public final class CodexTurn {
     public init() {}
     public func cancel() { runner.cancel() }
     /// Blocks until the turn ends. Returns the process status and the trailing non-JSON output (for error messages).
-    public func run(_ request: CodexRequest, executable: String, directory: URL, environment: [String: String], onEvent: @escaping (CodexEvent) -> Void) throws -> (status: Int32, stderr: String) {
+    public func run(_ request: CodexRequest, executable: String, directory: URL, environment: [String: String], images: [AgentImage] = [], onEvent: @escaping (CodexEvent) -> Void) throws -> (status: Int32, stderr: String) {
         var noise: [String] = []
         func consume(_ line: String) {
             if let event = CodexEvent.parse(line: line) { onEvent(event) }
             else if !line.trimmingCharacters(in: .whitespaces).isEmpty { noise.append(String(line.prefix(400))); if noise.count > 12 { noise.removeFirst() } }
         }
-        let result = try runner.run(executable, try request.arguments(), directory: directory, environment: environment, timeout: 3600,
-                                    lineBuffered: true, onOutput: consume)
+        let result = try AgentImage.withFiles(images) { urls in
+            try runner.run(executable, request.arguments(imageURLs: urls), directory: directory, environment: environment,
+                           timeout: 3600, lineBuffered: true, onOutput: consume)
+        }
         return (result.status, noise.joined(separator: "\n"))
     }
 }

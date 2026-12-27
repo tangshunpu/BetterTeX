@@ -22,7 +22,7 @@ public struct AntigravityRequest {
         }
     }
 
-    public func arguments() throws -> [String] {
+    func arguments(imageURLs: [URL]) throws -> [String] {
         guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw BetterTeXError.message(L10n.tr("请输入要发给 Antigravity 的内容。"))
         }
@@ -41,9 +41,18 @@ public struct AntigravityRequest {
             arguments += ["--conversation", conversation]
         }
         // agy has no system-prompt flag. Keep editor instructions out of the displayed user bubble.
-        let message = [instructions, prompt].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
+        var attachments: String?
+        if let first = imageURLs.first {
+            // agy headless input accepts text blocks only. Expose just this turn's private folder.
+            arguments += ["--add-dir", first.deletingLastPathComponent().path]
+            attachments = "View these attached images with the available file tool (view_file or read_file) before replying. If an image cannot be read, tell the user.\n"
+                + imageURLs.map(\.path).joined(separator: "\n")
+        }
+        let message = [instructions, attachments, prompt].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
         return arguments + ["--print=" + message]
     }
+
+    public func arguments() throws -> [String] { try arguments(imageURLs: []) }
 }
 
 /// Decodes agy's NDJSON events into the shared conversation timeline. Step indices are per turn.
@@ -59,7 +68,8 @@ public final class AntigravityStream {
               let event = object["event"] as? String else { return [] }
         let payload = object[event] as? [String: Any] ?? [:]
         var events: [CodexEvent] = []
-        if conversation == nil, let id = (object["conversation_id"] ?? payload["conversation_id"]) as? String, !id.isEmpty {
+        if conversation == nil, let id = [object["conversation_id"], payload["conversation_id"]]
+            .compactMap({ $0 as? String }).first(where: AgentHistory.validID) {
             conversation = id; events.append(.threadStarted(id))
         }
         switch event {
@@ -70,7 +80,7 @@ public final class AntigravityStream {
             switch payload["state"] as? String {
             case "ACTIVE": status = .running
             case "DONE": status = .done
-            case "ERROR", "FAILED", "CANCELLED": status = .failed
+            case "ERROR", "FAILED", "CANCELLED", "CANCELED", "INTERRUPTED": status = .failed
             default: return events
             }
             let id = "step-\(index)"
@@ -88,25 +98,68 @@ public final class AntigravityStream {
             default: break
             }
         case "result":
+            let status = payload["status"] as? String ?? "ERROR"
+            guard status != "RUNNING" else { return events }
             finished = true
-            guard payload["status"] as? String == "SUCCESS" else {
-                let reason = payload["error"] as? String ?? ""
-                let status = payload["status"] as? String ?? "ERROR"
-                events.append(.turnFailed(reason.isEmpty ? L10n.tr("这一轮没有完成（\(status)）。") : reason))
-                return events
+            // A DONE step can be just a progress note. The final event may supply the
+            // rest of the answer, including on an interrupted turn.
+            let last = lastResponse.flatMap { items[$0] }
+            let previous = last?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let response = payload["response"] as? String ?? ""
+            let final = response.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !final.isEmpty, final != previous || last?.status != .done {
+                let same = previous.isEmpty || final.hasPrefix(previous) || previous.hasPrefix(final)
+                let id = same ? last?.id ?? "result" : "result"
+                let text = previous.hasPrefix(final) ? last?.text ?? response : response
+                events.append(.item(CodexItem(id: id, kind: .message, text: text)))
             }
-            // The result repeats the answer. Fall back to it only if the last step was incomplete.
-            if let response = payload["response"] as? String, !response.isEmpty {
-                let last = lastResponse.flatMap { items[$0] }
-                if last == nil || last?.status == .running {
-                    events.append(.item(CodexItem(id: last?.id ?? "result", kind: .message, text: response)))
+            switch status {
+            case "WAITING":
+                events.append(.turnWaiting)
+            case "SUCCESS":
+                if final.isEmpty, items.values.contains(where: { !$0.questions.isEmpty }) {
+                    events.append(.turnWaiting)
+                } else if final.isEmpty && (previous.isEmpty || last?.status != .done) {
+                    events.append(.turnInterrupted(L10n.tr("Antigravity 没有返回完整回复。")))
+                } else {
+                    let usage = payload["usage"] as? [String: Any] ?? [:]
+                    events.append(.turnCompleted(inputTokens: integer(usage["input_tokens"]) ?? 0, outputTokens: integer(usage["output_tokens"]) ?? 0))
+                }
+            default:
+                let reason = errorMessage(payload["error"])
+                if ["INTERRUPTED", "CANCELED", "CANCELLED"].contains(status) ||
+                    (status == "ERROR" && (last != nil || !final.isEmpty || Self.isConnectionError(reason))) {
+                    events.append(interruption(reason))
+                } else {
+                    events.append(.turnFailed(reason.isEmpty ? L10n.tr("这一轮没有完成（\(status)）。") : reason))
                 }
             }
-            let usage = payload["usage"] as? [String: Any] ?? [:]
-            events.append(.turnCompleted(inputTokens: integer(usage["input_tokens"]) ?? 0, outputTokens: integer(usage["output_tokens"]) ?? 0))
         default: break
         }
         return events
+    }
+
+    private func errorMessage(_ error: Any?) -> String {
+        let text = error as? String ?? (error as? [String: Any])?["message"] as? String ?? ""
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func isConnectionError(_ text: String) -> Bool {
+        ["connection reset", "connection closed", "deadline exceeded", "timed out", "timeout", "eof",
+         "stream closed", "unavailable", "broken pipe"].contains { text.localizedCaseInsensitiveContains($0) }
+    }
+
+    private func interruption(_ reason: String) -> CodexEvent {
+        .turnInterrupted(L10n.tr("Antigravity 回复中断。") + (reason.isEmpty ? "" : "\n" + reason.prefix(400)))
+    }
+
+    func endOfStream(diagnostic: String, status: Int32) -> CodexEvent? {
+        guard !finished else { return nil }
+        finished = true
+        if conversation != nil || !items.isEmpty {
+            return interruption(diagnostic.isEmpty && status != 0 ? L10n.tr("agy 退出（\(status)）") : diagnostic)
+        }
+        return .turnFailed(diagnostic.isEmpty ? L10n.tr("Antigravity 未返回结果，请检查 agy 版本和登录状态。") : diagnostic)
     }
 
     private func tool(id: String, payload: [String: Any], previous: CodexItem?, status: CodexItem.Status) -> CodexItem? {
@@ -114,9 +167,12 @@ public final class AntigravityStream {
         let name = (payload["tool_name"] ?? info["name"]) as? String ?? ""
         let params = info["parameters"] as? [String: Any] ?? [:]
         let output = String((info["output"] as? String ?? "").prefix(32_000))
-        let error = (info["error"] ?? payload["error"]) as? String ?? ""
+        let error = errorMessage(info["error"] ?? payload["error"])
         var item: CodexItem
         if params.isEmpty, let previous { item = previous }
+        else if ["ask_question", "ask_user_question", "ask_user", "request_user_input"].contains(name) {
+            item = CodexItem(id: id, kind: .toolCall, text: name, questions: AgentQuestion.parse(params))
+        }
         else if name == "run_command", let command = params["CommandLine"] as? String {
             item = CodexItem(id: id, kind: .command, text: command)
         } else if ["write_to_file", "replace_file_content", "multi_replace_file_content"].contains(name),
@@ -152,26 +208,27 @@ public final class AntigravityTurn {
     public init() {}
     public func cancel() { runner.cancel() }
 
-    public func run(_ request: AntigravityRequest, executable: String, directory: URL, environment: [String: String],
+    public func run(_ request: AntigravityRequest, executable: String, directory: URL, environment: [String: String], images: [AgentImage] = [],
                     onEvent: @escaping (CodexEvent) -> Void) throws -> (status: Int32, stderr: String) {
         let stream = AntigravityStream()
         var diagnostic = "", needsLogin = false
         let result: CommandResult
         do {
-            result = try runner.run(executable, try request.arguments(), directory: directory, environment: environment,
-                                    timeout: 3600, lineBuffered: true) { line in
-                if line.hasPrefix("{") { stream.parse(line: line).forEach(onEvent) }
-                else if line.localizedCaseInsensitiveContains("authentication required") || line.hasPrefix("Waiting for authentication") {
-                    // Some versions wait for a browser callback even without a terminal.
-                    needsLogin = true; self.cancel()
-                } else if !line.isEmpty, !needsLogin { diagnostic = String(line.prefix(400)) }
+            result = try AgentImage.withFiles(images) { urls in
+                try runner.run(executable, request.arguments(imageURLs: urls), directory: directory, environment: environment,
+                               timeout: 3600, lineBuffered: true, separateStandardError: true) { line in
+                    guard !stream.finished else { return }
+                    if line.drop(while: { $0.isWhitespace }).first == "{" { stream.parse(line: line).forEach(onEvent) }
+                    else if line.localizedCaseInsensitiveContains("authentication required") || line.hasPrefix("Waiting for authentication") {
+                        // Some versions wait for a browser callback even without a terminal.
+                        needsLogin = true; self.cancel()
+                    } else if !line.isEmpty, !needsLogin { diagnostic = String(line.prefix(400)) }
+                }
             }
         } catch where needsLogin {
             throw BetterTeXError.message(L10n.tr("请先在终端运行 agy 登录 Antigravity，再重试。"))
         }
-        if !stream.finished {
-            onEvent(.turnFailed(diagnostic.isEmpty ? L10n.tr("Antigravity 未返回结果，请检查 agy 版本和登录状态。") : diagnostic))
-        }
+        if let event = stream.endOfStream(diagnostic: diagnostic, status: result.status) { onEvent(event) }
         return (result.status, diagnostic)
     }
 }

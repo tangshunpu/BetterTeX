@@ -27,16 +27,27 @@ public final class ProcessRunner: @unchecked Sendable {
 
     public func run(_ executable: String, _ arguments: [String] = [], directory: URL? = nil,
                     environment: [String: String]? = nil, timeout: TimeInterval = 120,
-                    lineBuffered: Bool = false, onOutput: ((String) -> Void)? = nil) throws -> CommandResult {
+                    input: Data? = nil, lineBuffered: Bool = false, separateStandardError: Bool = false,
+                    onOutput: ((String) -> Void)? = nil) throws -> CommandResult {
         let child = Process()
         child.executableURL = URL(fileURLWithPath: executable)
         child.arguments = arguments
         child.currentDirectoryURL = directory
         child.environment = environment
-        child.standardInput = FileHandle.nullDevice
-        let pipe = Pipe()
+        // An anonymous file avoids the argv size limit and a full stdin pipe blocking
+        // the output reader when the child emits events before reading a large request.
+        let stream = input.flatMap { _ in tmpfile() }
+        defer { if let stream { fclose(stream) } }
+        if let input {
+            guard let stream else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            let handle = FileHandle(fileDescriptor: fileno(stream), closeOnDealloc: false)
+            try handle.write(contentsOf: input)
+            try handle.seek(toOffset: 0)
+            child.standardInput = handle
+        } else { child.standardInput = FileHandle.nullDevice }
+        let pipe = Pipe(), diagnostics = separateStandardError ? Pipe() : nil
         child.standardOutput = pipe
-        child.standardError = pipe
+        child.standardError = diagnostics ?? pipe
         lock.lock()
         if cancelled { lock.unlock(); throw BetterTeXError.message(L10n.tr("操作已取消。")) }
         process = child
@@ -50,6 +61,28 @@ public final class ProcessRunner: @unchecked Sendable {
             }
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: deadline)
+        let captured: Data
+        if let diagnostics {
+            // A diagnostic must never split a JSON record on stdout. Drain both pipes
+            // concurrently, but deliver complete lines serially to the same consumer.
+            let delivery = NSLock(), reader = DispatchGroup()
+            let deliver: (String) -> Void = { line in delivery.withLock { onOutput?(line) } }
+            DispatchQueue.global(qos: .userInitiated).async(group: reader) {
+                _ = Self.drain(diagnostics, lineBuffered: lineBuffered, onOutput: deliver)
+            }
+            captured = Self.drain(pipe, lineBuffered: lineBuffered, onOutput: deliver)
+            reader.wait()
+        } else {
+            captured = Self.drain(pipe, lineBuffered: lineBuffered, onOutput: onOutput)
+        }
+        child.waitUntilExit()
+        deadline.cancel()
+        lock.lock(); process = nil; let wasCancelled = cancelled; lock.unlock()
+        if wasCancelled { throw BetterTeXError.message(L10n.tr("操作已取消。")) }
+        return CommandResult(status: child.terminationStatus, output: String(decoding: captured, as: UTF8.self))
+    }
+
+    private static func drain(_ pipe: Pipe, lineBuffered: Bool, onOutput: ((String) -> Void)?) -> Data {
         var captured = Data(), pending = Data()
         while true {
             let chunk = pipe.fileHandleForReading.availableData
@@ -66,11 +99,7 @@ public final class ProcessRunner: @unchecked Sendable {
             } else { onOutput?(String(decoding: chunk, as: UTF8.self)) }
         }
         if !pending.isEmpty { onOutput?(String(decoding: pending, as: UTF8.self)) }
-        child.waitUntilExit()
-        deadline.cancel()
-        lock.lock(); process = nil; let wasCancelled = cancelled; lock.unlock()
-        if wasCancelled { throw BetterTeXError.message(L10n.tr("操作已取消。")) }
-        return CommandResult(status: child.terminationStatus, output: String(decoding: captured, as: UTF8.self))
+        return captured
     }
 }
 
@@ -82,7 +111,12 @@ public enum BetterTeXError: LocalizedError {
 public struct Toolchain {
     public let environment: [String: String]
     public let paths: [String: String]
-    public subscript(_ name: String) -> String? { paths[name] }
+    public subscript(_ name: String) -> String? {
+        if let path = paths[name] { return path }
+        // The user can install the standalone CLI while the missing-tool prompt is open.
+        guard name == "agy", let home = environment["HOME"] else { return nil }
+        return Self.executable(name, in: [home + "/.local/bin"])
+    }
 
     public init(environment: [String: String], paths: [String: String]) {
         self.environment = environment; self.paths = paths
@@ -113,9 +147,52 @@ public struct Toolchain {
         discover(environment: ProcessInfo.processInfo.environment)
     }
 
+    private static func executable(_ name: String, in directories: [String]) -> String? {
+        directories.lazy.map { $0 + "/" + name }.first { path in
+            guard FileManager.default.isExecutableFile(atPath: path) else { return false }
+            // Older Antigravity IDE installs put an editor launcher named agy on PATH.
+            guard name == "agy" else { return true }
+            let target = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+            return !target.hasSuffix("/Contents/Resources/app/bin/antigravity")
+        }
+    }
+
+    // The desktop app and npm CLI share models_cache.json. An older CLI can reject a
+    // model advertised by the newer desktop client. Compare local package metadata
+    // without running either command on startup or changing the user's shell PATH.
+    static func preferredCodex(onPath path: String?, applications: [URL]) -> String? {
+        func packageVersion(_ file: URL, key: String, value: String) -> ReleaseVersion? {
+            guard let data = try? Data(contentsOf: file),
+                  let package = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  package[key] as? String == value, let version = package["version"] as? String else { return nil }
+            return ReleaseVersion(version)
+        }
+        var selected = path
+        var current: ReleaseVersion?
+        if let path {
+            let cli = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+            // Respect custom wrappers, version managers and unrecognized distributions.
+            guard cli.path.hasSuffix("/@openai/codex/bin/codex.js") else { return path }
+            let manifest = cli.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("package.json")
+            guard let version = packageVersion(manifest, key: "name", value: "@openai/codex") else { return path }
+            current = version
+        }
+        for app in applications {
+            guard Bundle(url: app)?.bundleIdentifier == "com.openai.codex" else { continue }
+            let root = app.appendingPathComponent("Contents/Resources/codex-cli")
+            let binary = root.appendingPathComponent("CodexCLI.app/Contents/MacOS/codex")
+            guard let version = packageVersion(root.appendingPathComponent("codex-package.json"), key: "variant", value: "codex"),
+                  current.map({ version > $0 }) ?? true,
+                  FileManager.default.isExecutableFile(atPath: binary.path) else { continue }
+            selected = binary.path
+            current = version
+        }
+        return selected
+    }
+
     static func discover(environment: [String: String]) -> Toolchain {
         var env = environment
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let home = env["HOME"] ?? FileManager.default.homeDirectoryForCurrentUser.path
         let shell = env["SHELL"] ?? "/bin/zsh"
         let login = loginEnvironment(shell: shell, inheriting: env)
         if let login {
@@ -135,8 +212,12 @@ public struct Toolchain {
         env["LANG"] = env["LANG"] ?? "en_US.UTF-8"
         var tools: [String: String] = [:]
         for name in ["latexmk", "pdflatex", "xelatex", "lualatex", "bibtex", "biber", "synctex", "git"] + AgentProvider.allCases.map(\.executableName) {
-            tools[name] = directories.map { $0 + "/" + name }.first { FileManager.default.isExecutableFile(atPath: $0) }
+            tools[name] = executable(name, in: directories)
         }
+        let applications = ["/Applications", home + "/Applications"].flatMap { directory in
+            ["ChatGPT.app", "Codex.app"].map { URL(fileURLWithPath: directory).appendingPathComponent($0) }
+        }
+        tools["codex"] = preferredCodex(onPath: tools["codex"], applications: applications)
         return Toolchain(environment: env, paths: tools)
     }
 }
