@@ -29,10 +29,20 @@ enum AgentLogo {
     }
 }
 
+/// Decoration only. The text view underneath handles clicks, cursor changes and drops.
+private final class ComposerPlaceholder: NSTextField {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 /// The multi-line prompt field: Return sends, Shift-Return inserts a line break.
 final class ComposerTextView: NSTextView {
     private let draftUndo = UndoManager()
     override var undoManager: UndoManager? { draftUndo }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {
+        if window?.firstResponder !== self { window?.makeFirstResponder(self) }
+        super.mouseDown(with: event)
+    }
     var onSubmit: (() -> Void)?
     var onImages: (([ComposerImage.Source]) -> Void)?
     override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
@@ -106,7 +116,7 @@ final class TerminalPanel: Surface, LocalProcessTerminalViewDelegate, NSTextView
     let logScroll = NSScrollView()
     let hint = Theme.label(L10n.tr("↩ 发送 · ⇧↩ 换行 · 使用本机登录"), size: 11, color: Theme.muted)
     private var composer: ComposerTextView { current.composer }
-    private let placeholder = Theme.label(L10n.tr("输入消息，或粘贴、拖入图片…"), size: 13.5, color: Theme.muted)
+    private let placeholder = ComposerPlaceholder(labelWithString: L10n.tr("输入消息，或粘贴、拖入图片…"))
     private let cardStack = NSStackView()
     private var imageStrip: AgentImageStrip?
     private let imageQueue = DispatchQueue(label: "dev.bettertex.composer-images", qos: .userInitiated)
@@ -226,9 +236,10 @@ final class TerminalPanel: Surface, LocalProcessTerminalViewDelegate, NSTextView
         cardStack.translatesAutoresizingMaskIntoConstraints = false; field.addSubview(cardStack)
         NSLayoutConstraint.activate([cardStack.leadingAnchor.constraint(equalTo: field.leadingAnchor, constant: 12), cardStack.trailingAnchor.constraint(equalTo: field.trailingAnchor, constant: -10), cardStack.topAnchor.constraint(equalTo: field.topAnchor, constant: 12), cardStack.bottomAnchor.constraint(equalTo: field.bottomAnchor, constant: -10)])
         // The placeholder sits over the text view but outside the scroll view, which would otherwise tile it.
+        placeholder.font = composer.font; placeholder.textColor = Theme.muted
         placeholder.translatesAutoresizingMaskIntoConstraints = false; placeholder.lineBreakMode = .byTruncatingTail; field.addSubview(placeholder)
         NSLayoutConstraint.activate([placeholder.leadingAnchor.constraint(equalTo: composerScroll.leadingAnchor), placeholder.topAnchor.constraint(equalTo: composerScroll.topAnchor, constant: 2), placeholder.trailingAnchor.constraint(lessThanOrEqualTo: composerScroll.trailingAnchor)])
-        field.addGestureRecognizer({ let click = NSClickGestureRecognizer(target: self, action: #selector(focusComposer)); click.delaysPrimaryMouseButtonEvents = false; return click }())
+        field.onFocus = { [weak self] in self?.focusComposer() }
         hint.alignment = .center; hint.lineBreakMode = .byTruncatingTail
         hint.setContentCompressionResistancePriority(.init(100), for: .horizontal)
         // Usage sits on its own slim line above the card, so the card's first row belongs to the context chip.
@@ -442,7 +453,7 @@ final class TerminalPanel: Surface, LocalProcessTerminalViewDelegate, NSTextView
         contextChip.setAccessibilityLabel(L10n.tr("附带上下文 \(name)")); contextChip.setAccessibilityValue(includeContext)
     }
     @objc private func toggleContext() { includeContext.toggle(); attachedContext = nil; updateContextChip() }
-    @objc private func focusComposer() { window?.makeFirstResponder(composer) }
+    private func focusComposer() { window?.makeFirstResponder(composer) }
     private func setComposer(_ text: String) {
         activeChat?.clearChoices(); current.answer = nil
         composer.string = text; textDidChange(Notification(name: NSText.didChangeNotification))

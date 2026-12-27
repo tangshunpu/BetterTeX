@@ -36,6 +36,84 @@ import BetterTeXCore
         XCTFail("Timed out waiting for the composer")
     }
 
+    func testEmptyComposerReceivesClicksOnPlaceholderAndBlankSpace() throws {
+        _ = NSApplication.shared
+        let panel = TerminalPanel(frame: NSRect(x: 0, y: 0, width: 404, height: 630))
+        let window = NSWindow(contentRect: panel.frame, styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false; window.contentView = panel
+        defer { panel.stopAll(); window.close() }
+        panel.contextFile = "paper.tex"
+        // AppKit drops mouse events for unordered windows. Keep this test behind the user's work.
+        window.alphaValue = 0
+        window.orderBack(nil)
+        let parent = try XCTUnwrap(panel.superview)
+        func click(_ point: NSPoint) throws {
+            func event(_ kind: NSEvent.EventType) throws -> NSEvent {
+                try XCTUnwrap(NSEvent.mouseEvent(with: kind, location: parent.convert(point, to: nil),
+                                                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                windowNumber: window.windowNumber, context: nil, eventNumber: 1,
+                                                clickCount: 1, pressure: 1))
+            }
+            // NSTextView tracks the mouse through mouse-up inside mouseDown.
+            let down = try event(.leftMouseDown), up = try event(.leftMouseUp)
+            NSApp.postEvent(up, atStart: true)
+            window.sendEvent(down)
+            if NSApp.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: false) === up {
+                _ = NSApp.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: true)
+                window.sendEvent(up)
+            }
+        }
+        func checkInput() throws {
+            panel.layoutSubtreeIfNeeded()
+            let input = try XCTUnwrap(views(ComposerTextView.self, in: panel).first)
+            let scroll = try XCTUnwrap(input.enclosingScrollView)
+            XCTAssertTrue(input.string.isEmpty)
+            let frame = scroll.convert(scroll.bounds, to: parent)
+            for point in [NSPoint(x: frame.minX + 10, y: frame.midY),
+                          NSPoint(x: frame.maxX - 18, y: frame.midY),
+                          NSPoint(x: frame.minX - 5, y: frame.midY),
+                          NSPoint(x: frame.midX, y: frame.maxY + 3),
+                          NSPoint(x: frame.midX, y: frame.minY - 3)] {
+                let hit = try XCTUnwrap(panel.hitTest(point))
+                if frame.contains(point) { XCTAssertTrue(hit === input, "\(panel.active) hit \(type(of: hit))") }
+                window.makeFirstResponder(nil)
+                try click(point)
+                XCTAssertTrue(window.firstResponder === input, "\(panel.active) click at \(point) hit \(type(of: hit))")
+                let key = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                                        context: nil, characters: "a", charactersIgnoringModifiers: "a", isARepeat: false, keyCode: 0))
+                window.sendEvent(key)
+                XCTAssertEqual(input.string, "a")
+                input.string = ""; input.didChangeText()
+            }
+            // A draft should keep native text hit testing, including repositioning the caret.
+            input.string = "abc"; input.didChangeText()
+            input.setSelectedRange(NSRange(location: 3, length: 0))
+            try click(NSPoint(x: frame.minX + 1, y: frame.midY))
+            XCTAssertEqual(input.selectedRange(), NSRange(location: 0, length: 0))
+            try click(NSPoint(x: frame.maxX - 18, y: frame.midY))
+            XCTAssertEqual(input.selectedRange(), NSRange(location: 3, length: 0))
+            input.string = ""; input.didChangeText()
+            let card = try XCTUnwrap(views(ComposerCard.self, in: panel).first)
+            for button in views(ActionButton.self, in: card) where !button.isHiddenOrHasHiddenAncestor {
+                let area = button.convert(button.bounds, to: parent)
+                XCTAssertTrue(panel.hitTest(NSPoint(x: area.midX, y: area.midY))?.isDescendant(of: button) == true)
+            }
+        }
+        try checkInput()
+        panel.select("Antigravity")
+        try checkInput()
+        panel.newSession()
+        try checkInput()
+        window.setContentSize(NSSize(width: 260, height: 520))
+        panel.select("Claude")
+        try checkInput()
+        panel.setFolded(true, horizontal: false)
+        panel.setFolded(false, horizontal: false)
+        panel.select("Codex")
+        try checkInput()
+    }
+
     func testParallelAgentTabsKeepTheirOwnTurnsDraftsAndHistory() async throws {
         _ = NSApplication.shared
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

@@ -64,7 +64,16 @@ struct ComposerImage {
 
 /// The whole composer accepts drops, including the margins around its text view.
 final class ComposerCard: Chip {
+    var onFocus: (() -> Void)?
     var onImages: (([ComposerImage.Source]) -> Void)?
+    // Handle unclaimed clicks in the padding without competing with the text view or buttons.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let hit = super.hitTest(point) else { return nil }
+        if hit is NSStackView || type(of: hit) == NSView.self { return self }
+        return hit
+    }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { onFocus?() }
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         ComposerImage.Source.read(sender.draggingPasteboard).isEmpty ? [] : .copy
     }
